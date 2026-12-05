@@ -2,6 +2,28 @@
 
 Personal Linux workstation configuration (GNOME 46 Wayland, Nordic Winter Slate + Golden Frost palette).
 
+## Usage
+
+### Restore on a fresh machine
+```bash
+git clone -b linux git@github.com:supianidz/DotFiles.git ~/DotFiles
+cd ~/DotFiles
+./restore.sh --dry-run   # preview changes
+./restore.sh             # apply (existing differing files are backed up to ~/.dotfiles-backup/)
+```
+
+Add to `~/.bashrc` (if not already present):
+```bash
+[ -f ~/.dotfiles/env ] && source ~/.dotfiles/env
+[ -f ~/.dotfiles/alias ] && source ~/.dotfiles/alias
+```
+
+### Backup local changes to repo
+```bash
+./backup.sh              # sync from $HOME to repo + secret check
+./backup.sh --push       # sync, commit, and push to origin/linux
+```
+
 ## Structure
 
 - `shell/` — Bash `env` (XDG-clean dev paths) and `alias`
