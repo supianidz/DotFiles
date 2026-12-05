@@ -1,0 +1,47 @@
+#!/bin/bash
+# Fast hardware brightness control for external monitor via DDC/CI (ddcutil)
+STEP=5
+CACHE="/tmp/ddc-brightness-${USER}"
+LOCK="/tmp/ddc-brightness-${USER}.lock"
+BUS_CACHE="/tmp/ddc-bus-${USER}"
+
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+# Auto-detect I2C bus once per boot
+if [ -r "$BUS_CACHE" ]; then
+  BUS=$(cat "$BUS_CACHE")
+else
+  BUS=$(ddcutil detect --brief 2>/dev/null | awk '/I2C bus:/{sub(".*/dev/i2c-","",$3); print $3; exit}')
+  [ -n "$BUS" ] && echo "$BUS" > "$BUS_CACHE"
+fi
+
+[ -z "$BUS" ] && exit 1
+
+if [ -r "$CACHE" ]; then
+  CUR=$(cat "$CACHE")
+else
+  CUR=$(ddcutil --bus="$BUS" --terse getvcp 10 2>/dev/null | awk '{print $4}')
+  CUR=${CUR:-50}
+fi
+
+case "$1" in
+  up)   NEW=$((CUR + STEP)) ;;
+  down) NEW=$((CUR - STEP)) ;;
+  [0-9]*) NEW="$1" ;;
+  get)  echo "$CUR"; exit 0 ;;
+  *)    echo "Usage: brightness [up|down|0-100|get]"; exit 1 ;;
+esac
+
+[ "$NEW" -lt 0 ] && NEW=0
+[ "$NEW" -gt 100 ] && NEW=100
+
+echo "$NEW" > "$CACHE"
+ddcutil --bus="$BUS" --noverify --sleep-multiplier=0.5 setvcp 10 "$NEW" >/dev/null 2>&1
+
+notify-send -a "Brightness" \
+  -i display-brightness-symbolic \
+  -h "int:value:${NEW}" \
+  -h "string:x-canonical-private-synchronous:ddc-brightness" \
+  -t 1500 \
+  "Brightness" "${NEW}%"

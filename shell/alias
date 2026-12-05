@@ -1,0 +1,6 @@
+alias apt='sudo apt'
+alias dpkg='sudo dpkg'
+alias artisan='php artisan'
+alias pest='./vendor/bin/pest'
+alias rector='./vendor/bin/rector'
+alias pub='flutter pub'

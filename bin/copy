@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+notify() {
+  local title="$1"
+  local body="$2"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Copy" -i edit-copy -t 2500 "$title" "$body" 2>/dev/null || true
+  fi
+}
+
+copy_bytes() {
+  local mime="$1"
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+    wl-copy --type "$mime" >/dev/null 2>&1
+  elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
+    xclip -selection clipboard -t "$mime" >/dev/null 2>&1
+  else
+    echo "Error: Neither wl-copy nor xclip is available." >&2
+    exit 1
+  fi
+}
+
+# Mode 1: Pipe (stdin is not a TTY and no file argument)
+if [ $# -eq 0 ]; then
+  if [ -t 0 ]; then
+    echo "Usage: copy <file>  OR  <command> | copy" >&2
+    exit 1
+  fi
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  cat > "$tmp"
+  copy_bytes "text/plain;charset=utf-8" < "$tmp"
+  lines=$(wc -l < "$tmp")
+  chars=$(wc -m < "$tmp")
+  notify "Copied from pipe" "${lines} lines (${chars} chars)"
+  exit 0
+fi
+
+# Mode 2: File argument
+file="$1"
+if [ ! -e "$file" ]; then
+  echo "copy: cannot access '$file': No such file or directory" >&2
+  exit 1
+fi
+if [ -d "$file" ]; then
+  echo "copy: '$file' is a directory" >&2
+  exit 1
+fi
+
+abs_path=$(realpath "$file")
+base_name=$(basename "$file")
+mime=$(file --mime-type -b "$abs_path")
+
+case "$mime" in
+  image/*)
+    copy_bytes "$mime" < "$abs_path"
+    notify "Image copied" "$base_name ($mime)"
+    ;;
+  text/*|application/json|application/xml|application/javascript|application/x-shellscript|application/x-yaml|inode/x-empty)
+    copy_bytes "text/plain;charset=utf-8" < "$abs_path"
+    lines=$(wc -l < "$abs_path")
+    notify "File content copied" "$base_name (${lines} lines)"
+    ;;
+  *)
+    printf 'file://%s\r\n' "$abs_path" | copy_bytes "text/uri-list"
+    notify "File copied" "$base_name ($mime)"
+    ;;
+esac

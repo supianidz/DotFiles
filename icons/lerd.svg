@@ -1,0 +1,44 @@
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- Papirus bottom shadow -->
+  <rect x="4" y="5" width="56" height="56" rx="14" ry="14" fill="#000000" opacity="0.2"/>
+  <!-- Papirus light squircle tile -->
+  <rect x="4" y="4" width="56" height="56" rx="14" ry="14" fill="#f2f2f2"/>
+  <!-- Papirus top inner highlight -->
+  <path d="M18 4C10.244 4 4 10.244 4 18v1C4 11.244 10.244 5 18 5h28c7.756 0 14 6.244 14 14v-1C60 10.244 53.756 4 46 4H18z" fill="#ffffff" opacity="0.6"/>
+
+  <!-- Subtle Papirus drop shadow under Lerd container mark -->
+  <g transform="translate(0, 1)" fill="#000000" opacity="0.16">
+    <!-- Vertical container front + side -->
+    <polygon points="15,17.5 16.5,15.8 25.5,12.5 25.5,40.2 15,42.3"/>
+    <polygon points="27.5,12.5 34.5,15.8 36,17.5 36,38.1 27.5,39.8"/>
+    <!-- Horizontal container front + side -->
+    <polygon points="15,44.2 44,38.2 44,51.5 16.5,51.5 15,50"/>
+    <polygon points="46,38.2 53.5,41.3 55,43 55,50 53.5,51.5 46,51.5"/>
+  </g>
+
+  <!-- Vertical container: front face -->
+  <polygon points="15,17.5 16.5,15.8 25.5,12.5 25.5,40.2 15,42.3" fill="#e53935"/>
+  <!-- Vertical container: right side face -->
+  <polygon points="27.5,12.5 34.5,15.8 36,17.5 36,38.1 27.5,39.8" fill="#c94a3c"/>
+
+  <!-- Vertical container: 4 slanted ribs -->
+  <g fill="#fadbd8">
+    <path d="M17.3,19.1 L22.7,17.2 C23.4,17 24,17.4 24,18.1 L24,19.1 C24,19.7 23.6,20.2 23,20.4 L17.6,22.3 C16.9,22.5 16.3,22.1 16.3,21.4 L16.3,20.4 C16.3,19.8 16.7,19.3 17.3,19.1 Z"/>
+    <path d="M17.3,25.2 L22.7,23.5 C23.4,23.3 24,23.7 24,24.4 L24,25.4 C24,26 23.6,26.5 23,26.7 L17.6,28.4 C16.9,28.6 16.3,28.2 16.3,27.5 L16.3,26.5 C16.3,25.9 16.7,25.4 17.3,25.2 Z"/>
+    <path d="M17.3,31.2 L22.7,29.7 C23.4,29.5 24,29.9 24,30.6 L24,31.6 C24,32.2 23.6,32.7 23,32.9 L17.6,34.4 C16.9,34.6 16.3,34.2 16.3,33.5 L16.3,32.5 C16.3,31.9 16.7,31.4 17.3,31.2 Z"/>
+    <path d="M17.3,37.1 L22.7,35.8 C23.4,35.6 24,36 24,36.7 L24,37.7 C24,38.3 23.6,38.8 23,39 L17.6,40.3 C16.9,40.5 16.3,40.1 16.3,39.4 L16.3,38.4 C16.3,37.8 16.7,37.3 17.3,37.1 Z"/>
+  </g>
+
+  <!-- Horizontal container: front face -->
+  <polygon points="15,44.2 44,38.2 44,51.5 16.5,51.5 15,50" fill="#e53935"/>
+  <!-- Horizontal container: right side face -->
+  <polygon points="46,38.2 53.5,41.3 55,43 55,50 53.5,51.5 46,51.5" fill="#c94a3c"/>
+
+  <!-- Horizontal container: 4 vertical ribs -->
+  <g fill="#fadbd8">
+    <rect x="19" y="45" width="3" height="5" rx="1.5"/>
+    <rect x="25.3" y="43.7" width="3" height="6.3" rx="1.5"/>
+    <rect x="31.6" y="42.4" width="3" height="7.6" rx="1.5"/>
+    <rect x="37.9" y="41.1" width="3" height="8.9" rx="1.5"/>
+  </g>
+</svg>

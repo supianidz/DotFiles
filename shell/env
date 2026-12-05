@@ -1,0 +1,28 @@
+# XDG-clean dev environment
+
+# Golang
+export GOROOT="/opt/go"
+export GOPATH="$HOME/.local/share/go"
+export GOCACHE="$HOME/.cache/go-build"
+export GOMODCACHE="$GOPATH/pkg/mod"
+
+# Rust
+export RUSTUP_HOME="$HOME/.local/share/rustup"
+export CARGO_HOME="$HOME/.local/share/cargo"
+
+# Flutter
+export FLUTTER_HOME="/opt/flutter"
+export PUB_CACHE="$HOME/.local/share/pub-cache"
+
+# Android SDK & Gradle
+export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+export ANDROID_HOME="/opt/android-sdk"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export ANDROID_USER_HOME="$HOME/.local/share/android"
+export GRADLE_USER_HOME="$HOME/.local/share/gradle"
+
+# Composer
+export COMPOSER_HOME="$HOME/.local/share/composer"
+
+# PATH additions
+export PATH="$GOROOT/bin:$GOPATH/bin:$CARGO_HOME/bin:$FLUTTER_HOME/bin:$PUB_CACHE/bin:$COMPOSER_HOME/vendor/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
