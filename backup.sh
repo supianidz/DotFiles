@@ -12,6 +12,9 @@ fi
 FILES=(
   ".dotfiles/alias|shell/alias"
   ".dotfiles/env|shell/env"
+  ".dotfiles/zshrc|shell/zshrc"
+  ".dotfiles/gitconfig|shell/gitconfig"
+  ".dotfiles/install.sh|shell/install.sh"
   ".local/bin/brightness|bin/brightness"
   ".local/bin/copy|bin/copy"
   ".config/fastfetch/config.jsonc|config/fastfetch/config.jsonc"

@@ -1,0 +1,9 @@
+[user]
+	name = SupianIDz
+	email = supianidz@gmail.com
+[init]
+	defaultBranch = main
+[core]
+	untrackedCache = true
+[rerere]
+	enabled = true

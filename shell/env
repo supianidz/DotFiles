@@ -1,5 +1,8 @@
 # XDG-clean dev environment
 
+# User local binaries
+export PATH="$HOME/.local/bin:$PATH"
+
 # Golang
 export GOROOT="/opt/go"
 export GOPATH="$HOME/.local/share/go"
@@ -24,5 +27,18 @@ export GRADLE_USER_HOME="$HOME/.local/share/gradle"
 # Composer
 export COMPOSER_HOME="$HOME/.local/share/composer"
 
+# Bun
+export BUN_INSTALL="$HOME/.bun"
+
+# NVM (lazy-loaded in zshrc)
+export NVM_DIR="$HOME/.nvm"
+
+# FZF defaults (use fd to respect .gitignore & skip heavy dirs)
+if command -v fd >/dev/null 2>&1; then
+  export FZF_DEFAULT_COMMAND='fd --type f --strip-cwd-prefix --hidden --follow --exclude .git --exclude node_modules --exclude vendor'
+  export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
+  export FZF_ALT_C_COMMAND='fd --type d --strip-cwd-prefix --hidden --follow --exclude .git --exclude node_modules --exclude vendor'
+fi
+
 # PATH additions
-export PATH="$GOROOT/bin:$GOPATH/bin:$CARGO_HOME/bin:$FLUTTER_HOME/bin:$PUB_CACHE/bin:$COMPOSER_HOME/vendor/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+export PATH="$HOME/.local/share/lerd/bin:$HOME/.opencode/bin:$BUN_INSTALL/bin:$GOROOT/bin:$GOPATH/bin:$CARGO_HOME/bin:$FLUTTER_HOME/bin:$PUB_CACHE/bin:$COMPOSER_HOME/vendor/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
