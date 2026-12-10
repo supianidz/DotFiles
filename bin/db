@@ -392,22 +392,32 @@ cmd_create() {
   local name="${POS_ARGS[0]:-}"
   validate_db_name "$name"
 
-  if [[ "$FLAG_DROP" == "true" && -z "$ENGINE" ]]; then
+  if [[ -z "$ENGINE" ]]; then
     local in_mysql="false" in_pgsql="false"
     container_running "$MYSQL_CONTAINER" && db_exists "mysql" "$name" && in_mysql="true"
     container_running "$PGSQL_CONTAINER" && db_exists "pgsql" "$name" && in_pgsql="true"
-    if [[ "$in_mysql" == "true" && "$in_pgsql" == "false" ]]; then
-      ENGINE="mysql"
-    elif [[ "$in_mysql" == "false" && "$in_pgsql" == "true" ]]; then
-      ENGINE="pgsql"
-    elif [[ "$in_mysql" == "true" && "$in_pgsql" == "true" ]]; then
-      info "Database '$name' exists in both MySQL and PostgreSQL." >&2
-      select_engine
+
+    if [[ "$FLAG_DROP" == "true" ]]; then
+      if [[ "$in_mysql" == "true" && "$in_pgsql" == "false" ]]; then
+        ENGINE="mysql"
+      elif [[ "$in_mysql" == "false" && "$in_pgsql" == "true" ]]; then
+        ENGINE="pgsql"
+      elif [[ "$in_mysql" == "true" && "$in_pgsql" == "true" ]]; then
+        info "Database '$name' exists in both MySQL and PostgreSQL." >&2
+        select_engine
+      else
+        select_engine
+      fi
     else
+      if [[ "$in_mysql" == "true" && "$in_pgsql" == "true" ]]; then
+        info "Database '$name' already exists in both MySQL and PostgreSQL." >&2
+      elif [[ "$in_mysql" == "true" ]]; then
+        info "Database '$name' already exists in MySQL." >&2
+      elif [[ "$in_pgsql" == "true" ]]; then
+        info "Database '$name' already exists in PostgreSQL." >&2
+      fi
       select_engine
     fi
-  else
-    select_engine
   fi
 
   require_container "$ENGINE"
@@ -475,7 +485,23 @@ cmd_import() {
     exit 1
   fi
 
-  select_engine
+  if [[ -z "$ENGINE" ]]; then
+    local in_mysql="false" in_pgsql="false"
+    container_running "$MYSQL_CONTAINER" && db_exists "mysql" "$name" && in_mysql="true"
+    container_running "$PGSQL_CONTAINER" && db_exists "pgsql" "$name" && in_pgsql="true"
+
+    if [[ "$in_mysql" == "true" && "$in_pgsql" == "false" ]]; then
+      ENGINE="mysql"
+    elif [[ "$in_mysql" == "false" && "$in_pgsql" == "true" ]]; then
+      ENGINE="pgsql"
+    elif [[ "$in_mysql" == "true" && "$in_pgsql" == "true" ]]; then
+      info "Database '$name' exists in both MySQL and PostgreSQL." >&2
+      select_engine
+    else
+      select_engine
+    fi
+  fi
+
   require_container "$ENGINE"
 
   if [[ "$FLAG_FRESH" == "true" ]]; then
