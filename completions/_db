@@ -74,6 +74,7 @@ _db() {
         '1:database:_db_databases' \
         '2:SQL file:_files -g "*.(sql|sql.gz|gz)"' \
         '--fresh[Drop and recreate database before importing]' \
+        '--force[Continue importing even if an SQL error occurs]' \
         '--mysql[Use MySQL]' \
         '--pgsql[Use PostgreSQL]' \
         '(-h --help)'{-h,--help}'[Show help]'

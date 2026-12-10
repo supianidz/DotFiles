@@ -54,6 +54,7 @@ ${C_BOLD}Command Options:${C_RESET}
            --vector                 Enable pgvector extension (PostgreSQL only)
   drop:    -y, --yes                Skip confirmation prompt
   import:  --fresh                  Drop and recreate the database before importing
+           --force                  Continue importing even if an SQL error occurs
 
 ${C_BOLD}Notes:${C_RESET}
   - If --mysql or --pgsql is omitted on create, drop, import, export, or shell,
@@ -519,31 +520,43 @@ cmd_import() {
   info "Importing $file ($size) into '$name' ($(engine_label "$ENGINE"))..."
 
   if [[ "$ENGINE" == "mysql" ]]; then
+    local mysql_flags=()
+    [[ "$FLAG_FORCE" == "true" ]] && mysql_flags+=("--force")
+
+    # MySQL 9 disallows md5() in GENERATED ALWAYS AS expressions (e.g. Laravel Pulse).
+    # Rewrite unhex(md5(<expr>)) -> unhex(left(sha2(<expr>, 256), 32)) on the fly.
+    mysql_compat_filter() {
+      LC_ALL=C sed -E 's/(GENERATED ALWAYS AS \()unhex\(md5\(([^)]+)\)\)/\1unhex(left(sha2(\2, 256), 32))/Ig'
+    }
+
     if [[ "$file" == *.gz ]]; then
       if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
-        pv "$file" | zcat | mysql_exec "$name"
+        pv "$file" | zcat | mysql_compat_filter | mysql_exec "${mysql_flags[@]}" "$name"
       else
-        zcat "$file" | mysql_exec "$name"
+        zcat "$file" | mysql_compat_filter | mysql_exec "${mysql_flags[@]}" "$name"
       fi
     else
       if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
-        pv "$file" | mysql_exec "$name"
+        pv "$file" | mysql_compat_filter | mysql_exec "${mysql_flags[@]}" "$name"
       else
-        mysql_exec "$name" < "$file"
+        mysql_compat_filter < "$file" | mysql_exec "${mysql_flags[@]}" "$name"
       fi
     fi
   else
+    local pgsql_flags=()
+    [[ "$FLAG_FORCE" != "true" ]] && pgsql_flags+=(-v ON_ERROR_STOP=1)
+
     if [[ "$file" == *.gz ]]; then
       if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
-        pv "$file" | zcat | pgsql_exec -d "$name" -v ON_ERROR_STOP=1 >/dev/null
+        pv "$file" | zcat | pgsql_exec -d "$name" "${pgsql_flags[@]}" >/dev/null
       else
-        zcat "$file" | pgsql_exec -d "$name" -v ON_ERROR_STOP=1 >/dev/null
+        zcat "$file" | pgsql_exec -d "$name" "${pgsql_flags[@]}" >/dev/null
       fi
     else
       if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
-        pv "$file" | pgsql_exec -d "$name" -v ON_ERROR_STOP=1 >/dev/null
+        pv "$file" | pgsql_exec -d "$name" "${pgsql_flags[@]}" >/dev/null
       else
-        pgsql_exec -d "$name" -v ON_ERROR_STOP=1 < "$file" >/dev/null
+        pgsql_exec -d "$name" "${pgsql_flags[@]}" < "$file" >/dev/null
       fi
     fi
   fi
@@ -650,6 +663,7 @@ FLAG_ALL="false"
 FLAG_PLAIN="false"
 FLAG_DROP="false"
 FLAG_FRESH="false"
+FLAG_FORCE="false"
 FLAG_VECTOR="false"
 FLAG_YES="false"
 POS_ARGS=()
@@ -685,6 +699,9 @@ for arg in "$@"; do
       ;;
     --fresh)
       FLAG_FRESH="true"
+      ;;
+    --force)
+      FLAG_FORCE="true"
       ;;
     --vector)
       FLAG_VECTOR="true"
