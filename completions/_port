@@ -1,0 +1,52 @@
+#compdef port
+
+_port_numbers() {
+  local -a ports
+  ports=(${(f)"$(port list --plain 2>/dev/null)"})
+  (( ${#ports} )) && _describe -t ports 'listening port' ports
+}
+
+_port() {
+  local -a commands
+  commands=(
+    'list:List listening ports (default)'
+    'kill:Kill process(es) using a port (fzf multi-select if omitted)'
+    'free:Find the next available free TCP port'
+    'help:Show help message'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'port command' commands
+    _port_numbers
+    return
+  fi
+
+  local subcmd="${words[2]}"
+  shift words
+  (( CURRENT-- ))
+
+  case "$subcmd" in
+    list|ls)
+      _arguments \
+        '1:port:_port_numbers' \
+        '--udp[Include UDP sockets]' \
+        '--all[Include UDP sockets]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    kill)
+      _arguments \
+        '1:port:_port_numbers' \
+        '(-9 --force)'{-9,--force}'[Send SIGKILL instead of SIGTERM]' \
+        '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
+        '--udp[Include UDP sockets]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    free)
+      _arguments \
+        '1:start port:' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+  esac
+}
+
+_port "$@"

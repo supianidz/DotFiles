@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Colors (disabled when stdout is not a TTY)
+if [[ -t 1 ]]; then
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_CYAN=$'\033[36m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_RESET=$'\033[0m'
+else
+  C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED="" C_RESET=""
+fi
+
+err()  { printf "%sError:%s %s\n" "$C_RED" "$C_RESET" "$*" >&2; }
+warn() { printf "%sWarning:%s %s\n" "$C_YELLOW" "$C_RESET" "$*" >&2; }
+ok()   { printf "%s✓%s %s\n" "$C_GREEN" "$C_RESET" "$*"; }
+info() { printf "%s→%s %s\n" "$C_CYAN" "$C_RESET" "$*"; }
+
+usage() {
+  cat <<EOF
+${C_BOLD}port${C_RESET} — Inspect and manage listening network ports
+
+${C_BOLD}Usage:${C_RESET}
+  port [port_number] [options]
+  port <command> [arguments] [options]
+
+${C_BOLD}Commands:${C_RESET}
+  ${C_CYAN}list${C_RESET} [port]        List listening ports (default if no command given)
+  ${C_CYAN}kill${C_RESET} [port]        Kill process(es) using a port (fzf multi-select if port omitted)
+  ${C_CYAN}free${C_RESET} [start]       Find the next available free TCP port (default start: 3000)
+  ${C_CYAN}help${C_RESET}               Show this help message
+
+${C_BOLD}Options:${C_RESET}
+  --udp              Include UDP sockets (TCP only by default)
+  --all              Alias for --udp
+  -9, --force        Send SIGKILL (-9) instead of SIGTERM when killing
+  -y, --yes          Skip confirmation prompt when killing
+  -h, --help         Show help
+
+${C_BOLD}Examples:${C_RESET}
+  port               List all listening TCP ports
+  port 3306          Check what is running on port 3306
+  port kill 3000     Kill the process on port 3000
+  port kill          Pick process(es) interactively with fzf and kill
+  port free 8000     Find next free TCP port >= 8000
+EOF
+}
+
+run_ss() {
+  local flags="-tlpnH"
+  [[ "$FLAG_UDP" == "true" ]] && flags="-tulpnH"
+
+  if sudo -n true 2>/dev/null; then
+    sudo -n ss "$flags" 2>/dev/null || ss "$flags" 2>/dev/null
+  else
+    ss "$flags" 2>/dev/null
+  fi
+}
+
+# Output tab-separated rows: port \t proto \t addr \t pid \t proc
+collect_ports() {
+  local filter_port="${1:-}"
+  run_ss | awk -v filter="$filter_port" '
+  {
+    proto = $1
+    local_ep = $5
+
+    # Split local_ep on last colon (handles IPv4, IPv6 [::]:port, and interface %eth0)
+    idx = 0
+    for (i = length(local_ep); i >= 1; i--) {
+      if (substr(local_ep, i, 1) == ":") {
+        idx = i
+        break
+      }
+    }
+    if (idx == 0) next
+    addr = substr(local_ep, 1, idx - 1)
+    p = substr(local_ep, idx + 1)
+
+    if (p !~ /^[0-9]+$/) next
+    if (filter != "" && p != filter) next
+
+    # Extract first process name & pid from users:(("name",pid=123,fd=4))
+    rest = ""
+    for (i = 7; i <= NF; i++) rest = rest " " $i
+
+    proc = "-"
+    pid = "-"
+    if (match(rest, /\(\("[^"]+",pid=[0-9]+/)) {
+      seg = substr(rest, RSTART, RLENGTH)
+      if (match(seg, /"[^"]+"/)) {
+        proc = substr(seg, RSTART + 1, RLENGTH - 2)
+      }
+      if (match(seg, /pid=[0-9]+/)) {
+        pid = substr(seg, RSTART + 4, RLENGTH - 4)
+      }
+    }
+
+    key = p "\t" proto "\t" addr "\t" pid "\t" proc
+    if (!(key in seen)) {
+      seen[key] = 1
+      print key
+    }
+  }' | sort -t$'\t' -k1,1n -k2,2 -k4,4n
+}
+
+cmd_list() {
+  local filter="${POS_ARGS[0]:-}"
+  if [[ -n "$filter" && ! "$filter" =~ ^[0-9]+$ ]]; then
+    err "Invalid port number: $filter"
+    exit 1
+  fi
+
+  local rows
+  rows="$(collect_ports "$filter")"
+
+  if [[ "$FLAG_PLAIN" == "true" ]]; then
+    [[ -n "$rows" ]] && printf "%s\n" "$rows" | cut -f1 | sort -nu
+    return 0
+  fi
+
+  if [[ -z "$rows" ]]; then
+    if [[ -n "$filter" ]]; then
+      ok "Port $filter is free."
+    else
+      info "No listening ports found."
+    fi
+    return 0
+  fi
+
+  printf "%s%-6s %-7s %-24s %-8s %s%s\n" "$C_BOLD" "PROTO" "PORT" "ADDRESS" "PID" "PROCESS" "$C_RESET"
+  local p proto addr pid proc
+  while IFS=$'\t' read -r p proto addr pid proc; do
+    printf "%-6s %s%-7s%s %-24s %s%-8s%s %s\n" \
+      "$proto" \
+      "$C_CYAN" "$p" "$C_RESET" \
+      "$addr" \
+      "$C_DIM" "$pid" "$C_RESET" \
+      "$proc"
+  done <<< "$rows"
+}
+
+kill_pid() {
+  local pid="$1"
+  local proc="$2"
+  local p="$3"
+  local sig="-TERM"
+  local sig_name="SIGTERM"
+  if [[ "$FLAG_FORCE" == "true" ]]; then
+    sig="-KILL"
+    sig_name="SIGKILL"
+  fi
+
+  if kill "$sig" "$pid" 2>/dev/null; then
+    ok "Sent $sig_name to PID $pid ($proc) on port $p."
+  elif sudo -n kill "$sig" "$pid" 2>/dev/null; then
+    ok "Sent $sig_name (sudo) to PID $pid ($proc) on port $p."
+  else
+    err "Failed to kill PID $pid ($proc) on port $p. Try with sudo."
+    return 1
+  fi
+}
+
+cmd_kill() {
+  local target="${POS_ARGS[0]:-}"
+  local targets=()
+
+  if [[ -z "$target" ]]; then
+    if ! command -v fzf >/dev/null 2>&1 || [[ ! -t 0 ]]; then
+      err "Port number is required. Usage: port kill <port> [-9|--force] [-y|--yes]"
+      exit 1
+    fi
+
+    local rows
+    rows="$(collect_ports "")"
+    if [[ -z "$rows" ]]; then
+      info "No listening ports found."
+      return 0
+    fi
+
+    local entries="" p proto addr pid proc
+    while IFS=$'\t' read -r p proto addr pid proc; do
+      [[ "$pid" == "-" ]] && continue
+      entries+="$(printf "%-6s %-7s %-22s pid=%-7s %s" "$proto" "$p" "$addr" "$pid" "$proc")"$'\n'
+    done <<< "$rows"
+
+    if [[ -z "$entries" ]]; then
+      err "No killable processes found (try running with sudo)."
+      exit 1
+    fi
+
+    local selections
+    if ! selections="$(printf "%s" "$entries" | fzf -m --height=50% --reverse --border --header="Tab: multi-select | Enter: confirm | Esc: cancel" --prompt="Kill port > ")"; then
+      info "Aborted."
+      return 0
+    fi
+
+    local line
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && targets+=("$line")
+    done <<< "$selections"
+  else
+    if [[ ! "$target" =~ ^[0-9]+$ ]]; then
+      err "Invalid port number: $target"
+      exit 1
+    fi
+
+    local rows
+    rows="$(collect_ports "$target")"
+    if [[ -z "$rows" ]]; then
+      ok "Nothing is listening on port $target."
+      return 0
+    fi
+
+    local p proto addr pid proc
+    while IFS=$'\t' read -r p proto addr pid proc; do
+      if [[ "$pid" == "-" ]]; then
+        warn "Port $p ($addr) has hidden PID (owned by another user; run with sudo)."
+        continue
+      fi
+      targets+=("$(printf "%-6s %-7s %-22s pid=%-7s %s" "$proto" "$p" "$addr" "$pid" "$proc")")
+    done <<< "$rows"
+  fi
+
+  if (( ${#targets[@]} == 0 )); then
+    err "No killable PID found."
+    exit 1
+  fi
+
+  # Deduplicate by PID
+  local unique_pids=()
+  local unique_lines=()
+  local item pid p proc seen_pid
+  for item in "${targets[@]}"; do
+    pid="$(printf "%s" "$item" | sed -nE 's/.*pid=([0-9]+).*/\1/p')"
+    seen_pid="false"
+    for existing in "${unique_pids[@]:-}"; do
+      if [[ "$existing" == "$pid" ]]; then
+        seen_pid="true"
+        break
+      fi
+    done
+    if [[ "$seen_pid" == "false" && -n "$pid" ]]; then
+      unique_pids+=("$pid")
+      unique_lines+=("$item")
+    fi
+  done
+
+  if [[ "$FLAG_YES" != "true" && -t 0 ]]; then
+    printf "%sProcess(es) to kill (%d):%s\n" "$C_BOLD" "${#unique_lines[@]}" "$C_RESET" >&2
+    for item in "${unique_lines[@]}"; do
+      printf "  %s- %s%s\n" "$C_YELLOW" "$item" "$C_RESET" >&2
+    done
+    local confirm=""
+    printf "Proceed? [y/N]: " >&2
+    read -r confirm || confirm=""
+    if [[ ! "${confirm,,}" =~ ^(y|yes)$ ]]; then
+      info "Aborted."
+      return 0
+    fi
+  fi
+
+  for item in "${unique_lines[@]}"; do
+    p="$(printf "%s" "$item" | awk '{print $2}')"
+    pid="$(printf "%s" "$item" | sed -nE 's/.*pid=([0-9]+).*/\1/p')"
+    proc="$(printf "%s" "$item" | awk '{print $5}')"
+    kill_pid "$pid" "$proc" "$p"
+  done
+}
+
+cmd_free() {
+  local start="${POS_ARGS[0]:-3000}"
+  if [[ ! "$start" =~ ^[0-9]+$ ]] || (( start < 1 || start > 65535 )); then
+    err "Invalid start port: $start (must be 1-65535)"
+    exit 1
+  fi
+
+  local used
+  used="$(collect_ports "" | cut -f1 | sort -nu)"
+  local p="$start"
+  while (( p <= 65535 )); do
+    if ! printf "%s\n" "$used" | grep -Fxq "$p"; then
+      printf "%s\n" "$p"
+      return 0
+    fi
+    (( p++ ))
+  done
+
+  err "No free port found >= $start."
+  exit 1
+}
+
+# --- Main Argument Parsing ---
+
+COMMAND=""
+FLAG_UDP="false"
+FLAG_FORCE="false"
+FLAG_YES="false"
+FLAG_PLAIN="false"
+POS_ARGS=()
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --udp|--all)
+      FLAG_UDP="true"
+      ;;
+    -9|--force)
+      FLAG_FORCE="true"
+      ;;
+    -y|--yes)
+      FLAG_YES="true"
+      ;;
+    --plain)
+      FLAG_PLAIN="true"
+      ;;
+    -*)
+      err "Unknown option: $arg"
+      printf "Run 'port --help' for usage.\n" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$COMMAND" ]]; then
+        if [[ "$arg" =~ ^[0-9]+$ ]]; then
+          COMMAND="list"
+          POS_ARGS+=("$arg")
+        else
+          COMMAND="$arg"
+        fi
+      else
+        POS_ARGS+=("$arg")
+      fi
+      ;;
+  esac
+done
+
+case "${COMMAND:-list}" in
+  help)
+    usage
+    ;;
+  list|ls)
+    cmd_list
+    ;;
+  kill)
+    cmd_kill
+    ;;
+  free)
+    cmd_free
+    ;;
+  *)
+    err "Unknown command: $COMMAND"
+    printf "Run 'port --help' for available commands.\n" >&2
+    exit 1
+    ;;
+esac
