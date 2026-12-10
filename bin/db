@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local Docker database configuration (overridable via environment variables)
+MYSQL_CONTAINER="${DB_MYSQL_CONTAINER:-mysql}"
+PGSQL_CONTAINER="${DB_PGSQL_CONTAINER:-pgsql}"
+MYSQL_USER="${DB_MYSQL_USER:-root}"
+PGSQL_USER="${DB_PGSQL_USER:-root}"
+MYSQL_PASS="${MYSQL_PWD:-exploded}"
+PGSQL_PASS="${PGPASSWORD:-exploded}"
+
+# Colors (disabled when stdout is not a TTY)
+if [[ -t 1 ]]; then
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_CYAN=$'\033[36m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_RESET=$'\033[0m'
+else
+  C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED="" C_RESET=""
+fi
+
+err()  { printf "%sError:%s %s\n" "$C_RED" "$C_RESET" "$*" >&2; }
+warn() { printf "%sWarning:%s %s\n" "$C_YELLOW" "$C_RESET" "$*" >&2; }
+ok()   { printf "%s✓%s %s\n" "$C_GREEN" "$C_RESET" "$*"; }
+info() { printf "%s→%s %s\n" "$C_CYAN" "$C_RESET" "$*"; }
+
+usage() {
+  cat <<EOF
+${C_BOLD}db${C_RESET} — Local Docker database manager (MySQL & PostgreSQL)
+
+${C_BOLD}Usage:${C_RESET}
+  db <command> [arguments] [options]
+
+${C_BOLD}Commands:${C_RESET}
+  ${C_CYAN}list${C_RESET}                              List databases (both engines grouped by default)
+  ${C_CYAN}create${C_RESET} <name>                     Create a database
+  ${C_CYAN}drop${C_RESET} [name]                       Drop a database (fuzzy picker if name omitted)
+  ${C_CYAN}import${C_RESET} <name> <file.sql[.gz]>     Import an SQL dump (auto-creates DB, supports .gz)
+  ${C_CYAN}export${C_RESET} [name] [file.sql[.gz]]     Export a database (fuzzy picker if name omitted)
+  ${C_CYAN}shell${C_RESET} [name]                      Open an interactive mysql or psql shell
+  ${C_CYAN}help${C_RESET}                              Show this help message
+
+${C_BOLD}Global Options:${C_RESET}
+  --mysql                           Use MySQL (container: ${MYSQL_CONTAINER})
+  --pgsql                           Use PostgreSQL (container: ${PGSQL_CONTAINER})
+  -h, --help                        Show help
+
+${C_BOLD}Command Options:${C_RESET}
+  list:    --all                    Include system databases
+  create:  --drop                   Drop the database first if it already exists
+           --vector                 Enable pgvector extension (PostgreSQL only)
+  drop:    -y, --yes                Skip confirmation prompt
+  import:  --fresh                  Drop and recreate the database before importing
+
+${C_BOLD}Notes:${C_RESET}
+  - If --mysql or --pgsql is omitted on create, drop, import, export, or shell,
+    you will be prompted to select an engine (default: MySQL).
+  - Omit [name] on drop, export, or shell to pick interactively with fzf.
+  - Passwords are read from MYSQL_PWD / PGPASSWORD environment variables.
+EOF
+}
+
+container_running() {
+  [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" == "true" ]]
+}
+
+require_container() {
+  local engine="$1"
+  if [[ "$engine" == "mysql" ]]; then
+    if ! container_running "$MYSQL_CONTAINER"; then
+      err "MySQL container '$MYSQL_CONTAINER' is not running."
+      printf "  Start it with: docker compose -f /opt/docker/mysql/compose.yaml up -d\n" >&2
+      exit 1
+    fi
+  else
+    if ! container_running "$PGSQL_CONTAINER"; then
+      err "PostgreSQL container '$PGSQL_CONTAINER' is not running."
+      printf "  Start it with: docker compose -f /opt/docker/postgre/compose.yaml up -d\n" >&2
+      exit 1
+    fi
+  fi
+}
+
+engine_label() {
+  if [[ "$1" == "mysql" ]]; then
+    printf "MySQL"
+  else
+    printf "PostgreSQL"
+  fi
+}
+
+select_engine() {
+  if [[ -n "$ENGINE" ]]; then
+    return 0
+  fi
+
+  if [[ ! -t 0 ]]; then
+    ENGINE="mysql"
+    return 0
+  fi
+
+  local choice=""
+  while true; do
+    printf "%sSelect database engine:%s\n" "$C_BOLD" "$C_RESET" >&2
+    printf "  1) MySQL %s(default)%s\n" "$C_DIM" "$C_RESET" >&2
+    printf "  2) PostgreSQL\n" >&2
+    printf "Choice [1]: " >&2
+    read -r choice || choice=""
+    case "${choice,,}" in
+      ""|1|m|mysql)
+        ENGINE="mysql"
+        return 0
+        ;;
+      2|p|pg|pgsql|postgres|postgresql)
+        ENGINE="pgsql"
+        return 0
+        ;;
+      *)
+        warn "Invalid choice '$choice'. Enter 1 (MySQL) or 2 (PostgreSQL)."
+        ;;
+    esac
+  done
+}
+
+detect_engine_for_db() {
+  local name="$1"
+  if [[ -n "$ENGINE" ]]; then
+    return 0
+  fi
+
+  local in_mysql="false"
+  local in_pgsql="false"
+
+  if container_running "$MYSQL_CONTAINER" && db_exists "mysql" "$name"; then
+    in_mysql="true"
+  fi
+  if container_running "$PGSQL_CONTAINER" && db_exists "pgsql" "$name"; then
+    in_pgsql="true"
+  fi
+
+  if [[ "$in_mysql" == "true" && "$in_pgsql" == "false" ]]; then
+    ENGINE="mysql"
+    return 0
+  elif [[ "$in_mysql" == "false" && "$in_pgsql" == "true" ]]; then
+    ENGINE="pgsql"
+    return 0
+  elif [[ "$in_mysql" == "true" && "$in_pgsql" == "true" ]]; then
+    info "Database '$name' exists in both MySQL and PostgreSQL." >&2
+    select_engine
+    return 0
+  else
+    err "Database '$name' was not found in MySQL or PostgreSQL."
+    exit 1
+  fi
+}
+
+validate_db_name() {
+  local name="$1"
+  if [[ -z "$name" ]]; then
+    err "Database name is required."
+    exit 1
+  fi
+  if [[ ! "$name" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    err "Invalid database name '$name'. Only letters, numbers, '_', '-', and '.' are allowed."
+    exit 1
+  fi
+}
+
+mysql_exec() {
+  docker exec -i -e "MYSQL_PWD=$MYSQL_PASS" "$MYSQL_CONTAINER" mysql -u"$MYSQL_USER" "$@"
+}
+
+pgsql_exec() {
+  docker exec -i -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" psql -U "$PGSQL_USER" "$@"
+}
+
+db_exists() {
+  local engine="$1"
+  local name="$2"
+  if [[ "$engine" == "mysql" ]]; then
+    local found
+    found="$(mysql_exec -N -s -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$name';")"
+    [[ "$found" == "$name" ]]
+  else
+    local found
+    found="$(pgsql_exec -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '$name';")"
+    [[ "$found" == "1" ]]
+  fi
+}
+
+format_size() {
+  local file="$1"
+  du -h "$file" 2>/dev/null | awk '{print $1}'
+}
+
+format_duration() {
+  local secs="$1"
+  if (( secs < 60 )); then
+    printf "%ds" "$secs"
+  else
+    printf "%dm%02ds" $(( secs / 60 )) $(( secs % 60 ))
+  fi
+}
+
+PICKED_DB=""
+pick_db_fzf() {
+  local prompt="$1"
+  local include_shell="${2:-false}"
+
+  if ! command -v fzf >/dev/null 2>&1 || [[ ! -t 0 ]]; then
+    return 1
+  fi
+
+  local entries=""
+  local db
+
+  if [[ -z "$ENGINE" || "$ENGINE" == "mysql" ]] && container_running "$MYSQL_CONTAINER"; then
+    if [[ "$include_shell" == "true" ]]; then
+      entries+="[mysql] (server shell)"$'\n'
+    fi
+    while IFS= read -r db; do
+      [[ -n "$db" ]] && entries+="[mysql] $db"$'\n'
+    done < <(list_engine_dbs "mysql" "$FLAG_ALL" "true")
+  fi
+
+  if [[ -z "$ENGINE" || "$ENGINE" == "pgsql" ]] && container_running "$PGSQL_CONTAINER"; then
+    if [[ "$include_shell" == "true" ]]; then
+      entries+="[pgsql] (server shell)"$'\n'
+    fi
+    while IFS= read -r db; do
+      [[ -n "$db" ]] && entries+="[pgsql] $db"$'\n'
+    done < <(list_engine_dbs "pgsql" "$FLAG_ALL" "true")
+  fi
+
+  if [[ -z "$entries" ]]; then
+    err "No databases found."
+    exit 1
+  fi
+
+  local selection
+  if ! selection="$(printf "%s" "$entries" | fzf --height=40% --reverse --border --prompt="$prompt > ")"; then
+    info "Aborted."
+    exit 0
+  fi
+
+  if [[ "$selection" =~ ^\[(mysql|pgsql)\]\ (.+)$ ]]; then
+    ENGINE="${BASH_REMATCH[1]}"
+    if [[ "${BASH_REMATCH[2]}" == "(server shell)" ]]; then
+      PICKED_DB=""
+    else
+      PICKED_DB="${BASH_REMATCH[2]}"
+    fi
+    return 0
+  fi
+
+  return 1
+}
+
+# --- Subcommands ---
+
+list_engine_dbs() {
+  local engine="$1"
+  local show_all="$2"
+  local plain="$3"
+
+  if [[ "$engine" == "mysql" ]]; then
+    if ! container_running "$MYSQL_CONTAINER"; then
+      [[ "$plain" == "true" ]] && return 0
+      printf "%sMySQL%s %s(%s)%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$MYSQL_CONTAINER" "$C_RESET"
+      printf "  %s(container not running)%s\n" "$C_YELLOW" "$C_RESET"
+      return 0
+    fi
+
+    local query
+    if [[ "$show_all" == "true" ]]; then
+      query="SHOW DATABASES;"
+    else
+      query="SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME;"
+    fi
+
+    local dbs
+    dbs="$(mysql_exec -N -s -e "$query")"
+
+    if [[ "$plain" == "true" ]]; then
+      [[ -n "$dbs" ]] && printf "%s\n" "$dbs"
+      return 0
+    fi
+
+    printf "%sMySQL%s %s(%s)%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$MYSQL_CONTAINER" "$C_RESET"
+    if [[ -z "$dbs" ]]; then
+      printf "  %s(no databases)%s\n" "$C_DIM" "$C_RESET"
+    else
+      while IFS= read -r db; do
+        printf "  %s\n" "$db"
+      done <<< "$dbs"
+    fi
+  else
+    if ! container_running "$PGSQL_CONTAINER"; then
+      [[ "$plain" == "true" ]] && return 0
+      printf "%sPostgreSQL%s %s(%s)%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$PGSQL_CONTAINER" "$C_RESET"
+      printf "  %s(container not running)%s\n" "$C_YELLOW" "$C_RESET"
+      return 0
+    fi
+
+    local query
+    if [[ "$show_all" == "true" ]]; then
+      query="SELECT datname FROM pg_database ORDER BY datname;"
+    else
+      query="SELECT datname FROM pg_database WHERE datistemplate = false AND datname <> 'postgres' ORDER BY datname;"
+    fi
+
+    local dbs
+    dbs="$(pgsql_exec -d postgres -tAc "$query")"
+
+    if [[ "$plain" == "true" ]]; then
+      [[ -n "$dbs" ]] && printf "%s\n" "$dbs"
+      return 0
+    fi
+
+    printf "%sPostgreSQL%s %s(%s)%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$PGSQL_CONTAINER" "$C_RESET"
+    if [[ -z "$dbs" ]]; then
+      printf "  %s(no databases)%s\n" "$C_DIM" "$C_RESET"
+    else
+      while IFS= read -r db; do
+        printf "  %s\n" "$db"
+      done <<< "$dbs"
+    fi
+  fi
+}
+
+cmd_list() {
+  if [[ -n "$ENGINE" ]]; then
+    list_engine_dbs "$ENGINE" "$FLAG_ALL" "$FLAG_PLAIN"
+  else
+    list_engine_dbs "mysql" "$FLAG_ALL" "$FLAG_PLAIN"
+    [[ "$FLAG_PLAIN" != "true" ]] && printf "\n"
+    list_engine_dbs "pgsql" "$FLAG_ALL" "$FLAG_PLAIN"
+  fi
+}
+
+drop_db_raw() {
+  local engine="$1"
+  local name="$2"
+  if [[ "$engine" == "mysql" ]]; then
+    mysql_exec -e "DROP DATABASE IF EXISTS \`$name\`;"
+  else
+    pgsql_exec -d postgres -q -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);"
+  fi
+}
+
+create_db_raw() {
+  local engine="$1"
+  local name="$2"
+  if [[ "$engine" == "mysql" ]]; then
+    mysql_exec -e "CREATE DATABASE IF NOT EXISTS \`$name\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+  else
+    if ! db_exists "pgsql" "$name"; then
+      pgsql_exec -d postgres -q -c "CREATE DATABASE \"$name\";"
+    fi
+  fi
+}
+
+cmd_create() {
+  local name="${POS_ARGS[0]:-}"
+  validate_db_name "$name"
+
+  if [[ "$FLAG_DROP" == "true" && -z "$ENGINE" ]]; then
+    local in_mysql="false" in_pgsql="false"
+    container_running "$MYSQL_CONTAINER" && db_exists "mysql" "$name" && in_mysql="true"
+    container_running "$PGSQL_CONTAINER" && db_exists "pgsql" "$name" && in_pgsql="true"
+    if [[ "$in_mysql" == "true" && "$in_pgsql" == "false" ]]; then
+      ENGINE="mysql"
+    elif [[ "$in_mysql" == "false" && "$in_pgsql" == "true" ]]; then
+      ENGINE="pgsql"
+    elif [[ "$in_mysql" == "true" && "$in_pgsql" == "true" ]]; then
+      info "Database '$name' exists in both MySQL and PostgreSQL." >&2
+      select_engine
+    else
+      select_engine
+    fi
+  else
+    select_engine
+  fi
+
+  require_container "$ENGINE"
+
+  if [[ "$FLAG_DROP" == "true" ]]; then
+    info "Dropping database '$name' on $(engine_label "$ENGINE")..."
+    drop_db_raw "$ENGINE" "$name"
+  elif db_exists "$ENGINE" "$name"; then
+    warn "Database '$name' already exists on $(engine_label "$ENGINE"). Use --drop to recreate it."
+    return 0
+  fi
+
+  create_db_raw "$ENGINE" "$name"
+  ok "Created database '$name' on $(engine_label "$ENGINE")."
+
+  if [[ "$FLAG_VECTOR" == "true" ]]; then
+    if [[ "$ENGINE" == "pgsql" ]]; then
+      pgsql_exec -d "$name" -q -c "CREATE EXTENSION IF NOT EXISTS vector;"
+      ok "Enabled 'vector' extension on '$name'."
+    else
+      warn "--vector is only supported on PostgreSQL (ignored)."
+    fi
+  fi
+}
+
+cmd_drop() {
+  local name="${POS_ARGS[0]:-}"
+  if [[ -z "$name" ]] && pick_db_fzf "Drop database"; then
+    name="$PICKED_DB"
+  fi
+  validate_db_name "$name"
+  detect_engine_for_db "$name"
+  require_container "$ENGINE"
+
+  if ! db_exists "$ENGINE" "$name"; then
+    err "Database '$name' does not exist on $(engine_label "$ENGINE")."
+    exit 1
+  fi
+
+  if [[ "$FLAG_YES" != "true" && -t 0 ]]; then
+    local confirm=""
+    printf "Drop database '%s' on %s? [y/N]: " "$name" "$(engine_label "$ENGINE")" >&2
+    read -r confirm || confirm=""
+    if [[ ! "${confirm,,}" =~ ^(y|yes)$ ]]; then
+      info "Aborted."
+      return 0
+    fi
+  fi
+
+  drop_db_raw "$ENGINE" "$name"
+  ok "Dropped database '$name' from $(engine_label "$ENGINE")."
+}
+
+cmd_import() {
+  local name="${POS_ARGS[0]:-}"
+  local file="${POS_ARGS[1]:-}"
+  validate_db_name "$name"
+
+  if [[ -z "$file" ]]; then
+    err "SQL file path is required. Usage: db import <name> <file.sql[.gz]> [--mysql|--pgsql]"
+    exit 1
+  fi
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    err "File not found or not readable: $file"
+    exit 1
+  fi
+
+  select_engine
+  require_container "$ENGINE"
+
+  if [[ "$FLAG_FRESH" == "true" ]]; then
+    info "Recreating database '$name' on $(engine_label "$ENGINE")..."
+    drop_db_raw "$ENGINE" "$name"
+    create_db_raw "$ENGINE" "$name"
+  elif ! db_exists "$ENGINE" "$name"; then
+    info "Database '$name' does not exist; creating it..."
+    create_db_raw "$ENGINE" "$name"
+  fi
+
+  local size start_ts elapsed
+  size="$(format_size "$file")"
+  start_ts="$(date +%s)"
+  info "Importing $file ($size) into '$name' ($(engine_label "$ENGINE"))..."
+
+  if [[ "$ENGINE" == "mysql" ]]; then
+    if [[ "$file" == *.gz ]]; then
+      if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
+        pv "$file" | zcat | mysql_exec "$name"
+      else
+        zcat "$file" | mysql_exec "$name"
+      fi
+    else
+      if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
+        pv "$file" | mysql_exec "$name"
+      else
+        mysql_exec "$name" < "$file"
+      fi
+    fi
+  else
+    if [[ "$file" == *.gz ]]; then
+      if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
+        pv "$file" | zcat | pgsql_exec -d "$name" -v ON_ERROR_STOP=1 >/dev/null
+      else
+        zcat "$file" | pgsql_exec -d "$name" -v ON_ERROR_STOP=1 >/dev/null
+      fi
+    else
+      if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
+        pv "$file" | pgsql_exec -d "$name" -v ON_ERROR_STOP=1 >/dev/null
+      else
+        pgsql_exec -d "$name" -v ON_ERROR_STOP=1 < "$file" >/dev/null
+      fi
+    fi
+  fi
+
+  elapsed=$(( $(date +%s) - start_ts ))
+  ok "Imported $file ($size) into '$name' ($(engine_label "$ENGINE")) in $(format_duration "$elapsed")."
+}
+
+cmd_export() {
+  local name="${POS_ARGS[0]:-}"
+  local out="${POS_ARGS[1]:-}"
+  if [[ -z "$name" ]] && pick_db_fzf "Export database"; then
+    name="$PICKED_DB"
+  fi
+  validate_db_name "$name"
+  detect_engine_for_db "$name"
+  require_container "$ENGINE"
+
+  if ! db_exists "$ENGINE" "$name"; then
+    err "Database '$name' does not exist on $(engine_label "$ENGINE")."
+    exit 1
+  fi
+
+  if [[ -z "$out" ]]; then
+    out="${name}-$(date +%Y-%m-%d_%H%M%S).sql"
+  fi
+
+  local out_dir
+  out_dir="$(dirname "$out")"
+  if [[ ! -d "$out_dir" ]]; then
+    err "Output directory does not exist: $out_dir"
+    exit 1
+  fi
+
+  local start_ts elapsed size
+  start_ts="$(date +%s)"
+  info "Exporting '$name' ($(engine_label "$ENGINE")) to $out..."
+
+  # Clean up partial output file if export fails
+  trap 'rm -f "$out"' ERR
+
+  if [[ "$ENGINE" == "mysql" ]]; then
+    if [[ "$out" == *.gz ]]; then
+      docker exec -e "MYSQL_PWD=$MYSQL_PASS" "$MYSQL_CONTAINER" \
+        mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --set-gtid-purged=OFF "$name" \
+        | gzip -c > "$out"
+    else
+      docker exec -e "MYSQL_PWD=$MYSQL_PASS" "$MYSQL_CONTAINER" \
+        mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --set-gtid-purged=OFF "$name" \
+        > "$out"
+    fi
+  else
+    if [[ "$out" == *.gz ]]; then
+      docker exec -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" \
+        pg_dump -U "$PGSQL_USER" -d "$name" \
+        | gzip -c > "$out"
+    else
+      docker exec -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" \
+        pg_dump -U "$PGSQL_USER" -d "$name" \
+        > "$out"
+    fi
+  fi
+
+  trap - ERR
+  elapsed=$(( $(date +%s) - start_ts ))
+  size="$(format_size "$out")"
+  ok "Exported '$name' ($(engine_label "$ENGINE")) to $out ($size) in $(format_duration "$elapsed")."
+}
+
+cmd_shell() {
+  local name="${POS_ARGS[0]:-}"
+  if [[ -z "$name" ]] && pick_db_fzf "Open shell" "true"; then
+    name="$PICKED_DB"
+  fi
+  if [[ -n "$name" ]]; then
+    validate_db_name "$name"
+    detect_engine_for_db "$name"
+  else
+    select_engine
+  fi
+  require_container "$ENGINE"
+
+  if [[ "$ENGINE" == "mysql" ]]; then
+    if [[ -n "$name" ]]; then
+      exec docker exec -it -e "MYSQL_PWD=$MYSQL_PASS" "$MYSQL_CONTAINER" mysql -u"$MYSQL_USER" "$name"
+    else
+      exec docker exec -it -e "MYSQL_PWD=$MYSQL_PASS" "$MYSQL_CONTAINER" mysql -u"$MYSQL_USER"
+    fi
+  else
+    exec docker exec -it -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" psql -U "$PGSQL_USER" -d "${name:-postgres}"
+  fi
+}
+
+# --- Main Argument Parsing ---
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 0
+fi
+
+COMMAND=""
+ENGINE=""
+FLAG_ALL="false"
+FLAG_PLAIN="false"
+FLAG_DROP="false"
+FLAG_FRESH="false"
+FLAG_VECTOR="false"
+FLAG_YES="false"
+POS_ARGS=()
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --mysql)
+      if [[ -n "$ENGINE" && "$ENGINE" != "mysql" ]]; then
+        err "Cannot specify both --mysql and --pgsql."
+        exit 1
+      fi
+      ENGINE="mysql"
+      ;;
+    --pgsql|--postgres|--postgresql)
+      if [[ -n "$ENGINE" && "$ENGINE" != "pgsql" ]]; then
+        err "Cannot specify both --mysql and --pgsql."
+        exit 1
+      fi
+      ENGINE="pgsql"
+      ;;
+    --all)
+      FLAG_ALL="true"
+      ;;
+    --plain)
+      FLAG_PLAIN="true"
+      ;;
+    --drop)
+      FLAG_DROP="true"
+      ;;
+    --fresh)
+      FLAG_FRESH="true"
+      ;;
+    --vector)
+      FLAG_VECTOR="true"
+      ;;
+    -y|--yes)
+      FLAG_YES="true"
+      ;;
+    -*)
+      err "Unknown option: $arg"
+      printf "Run 'db --help' for usage.\n" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$COMMAND" ]]; then
+        COMMAND="$arg"
+      else
+        POS_ARGS+=("$arg")
+      fi
+      ;;
+  esac
+done
+
+case "$COMMAND" in
+  ""|help)
+    usage
+    ;;
+  list|ls)
+    cmd_list
+    ;;
+  create)
+    cmd_create
+    ;;
+  drop)
+    cmd_drop
+    ;;
+  import)
+    cmd_import
+    ;;
+  export)
+    cmd_export
+    ;;
+  shell)
+    cmd_shell
+    ;;
+  *)
+    err "Unknown command: $COMMAND"
+    printf "Run 'db --help' for available commands.\n" >&2
+    exit 1
+    ;;
+esac

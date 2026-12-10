@@ -1,0 +1,99 @@
+#compdef db
+
+_db_databases() {
+  local engine=""
+  local word
+  for word in "${words[@]}"; do
+    case "$word" in
+      --mysql) engine="mysql" ;;
+      --pgsql|--postgres|--postgresql) engine="pgsql" ;;
+    esac
+  done
+
+  local -a mysql_dbs pgsql_dbs
+
+  if [[ -z "$engine" || "$engine" == "mysql" ]]; then
+    mysql_dbs=(${(f)"$(db list --mysql --plain 2>/dev/null)"})
+    (( ${#mysql_dbs} )) && _wanted mysql-databases expl 'MySQL database' compadd -a mysql_dbs
+  fi
+
+  if [[ -z "$engine" || "$engine" == "pgsql" ]]; then
+    pgsql_dbs=(${(f)"$(db list --pgsql --plain 2>/dev/null)"})
+    (( ${#pgsql_dbs} )) && _wanted pgsql-databases expl 'PostgreSQL database' compadd -a pgsql_dbs
+  fi
+}
+
+_db() {
+  local -a commands
+  commands=(
+    'list:List databases (both engines grouped by default)'
+    'create:Create a database'
+    'drop:Drop a database'
+    'import:Import an SQL dump (.sql or .sql.gz)'
+    'export:Export a database to an SQL dump'
+    'shell:Open an interactive mysql or psql shell'
+    'help:Show help message'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'db command' commands
+    return
+  fi
+
+  local subcmd="${words[2]}"
+  shift words
+  (( CURRENT-- ))
+
+  case "$subcmd" in
+    list|ls)
+      _arguments \
+        '--mysql[List MySQL databases only]' \
+        '--pgsql[List PostgreSQL databases only]' \
+        '--all[Include system databases]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    create)
+      _arguments \
+        '1:database:_db_databases' \
+        '--drop[Drop existing database before creating]' \
+        '--vector[Enable pgvector extension (PostgreSQL only)]' \
+        '--mysql[Use MySQL]' \
+        '--pgsql[Use PostgreSQL]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    drop)
+      _arguments \
+        '1:database:_db_databases' \
+        '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
+        '--mysql[Use MySQL]' \
+        '--pgsql[Use PostgreSQL]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    import)
+      _arguments \
+        '1:database:_db_databases' \
+        '2:SQL file:_files -g "*.(sql|sql.gz|gz)"' \
+        '--fresh[Drop and recreate database before importing]' \
+        '--mysql[Use MySQL]' \
+        '--pgsql[Use PostgreSQL]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    export)
+      _arguments \
+        '1:database:_db_databases' \
+        '2:output file:_files' \
+        '--mysql[Use MySQL]' \
+        '--pgsql[Use PostgreSQL]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    shell)
+      _arguments \
+        '1:database:_db_databases' \
+        '--mysql[Use MySQL]' \
+        '--pgsql[Use PostgreSQL]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+  esac
+}
+
+_db "$@"

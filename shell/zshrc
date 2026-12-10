@@ -40,3 +40,12 @@ nvm() {
 
 # zoxide
 command -v zoxide >/dev/null 2>&1 && eval "$(zoxide init zsh)"
+
+. "$HOME/.config/laravel-cli/env.sh"
+
+# Lerd (disabled from PATH to use host PHP/Composer/Laravel; use `lerd php` if needed)
+# export PATH="/home/supianidz/.local/share/lerd/bin:$PATH"
+
+# Lerd completions
+fpath=(/home/supianidz/.local/share/zsh/site-functions $fpath)
+autoload -Uz compinit && compinit
