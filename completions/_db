@@ -23,15 +23,29 @@ _db_databases() {
   fi
 }
 
+_db_services() {
+  local -a services
+  services=(
+    'mysql:MySQL 9 (port 3306)'
+    'pgsql:PostgreSQL 18 + pgvector (port 5432)'
+    'valkey:Valkey 8 Redis-compatible (port 6379)'
+    'mailpit:Mailpit SMTP & Web UI (ports 1025, 8025)'
+  )
+  _describe -t services 'service' services
+}
+
 _db() {
   local -a commands
   commands=(
-    'list:List databases (both engines grouped by default)'
+    'list:List databases with sizes (both engines grouped)'
     'create:Create a database'
-    'drop:Drop a database'
+    'drop:Drop database(s) (fzf multi-select if name omitted)'
+    'clone:Clone a database directly without an intermediate file'
     'import:Import an SQL dump (.sql or .sql.gz)'
     'export:Export a database to an SQL dump'
     'shell:Open an interactive mysql or psql shell'
+    'status:Show local Docker DB & mail service status'
+    'up:Start local Docker services (mysql, pgsql, valkey, mailpit)'
     'help:Show help message'
   )
 
@@ -69,6 +83,15 @@ _db() {
         '--pgsql[Use PostgreSQL]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
+    clone)
+      _arguments \
+        '1:source database:_db_databases' \
+        '2:target database:' \
+        '--fresh[Drop and recreate target database if it exists]' \
+        '--mysql[Use MySQL]' \
+        '--pgsql[Use PostgreSQL]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
     import)
       _arguments \
         '1:database:_db_databases' \
@@ -93,6 +116,14 @@ _db() {
         '--mysql[Use MySQL]' \
         '--pgsql[Use PostgreSQL]' \
         '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    up)
+      _arguments \
+        '1:service:_db_services' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    status)
+      _arguments '(-h --help)'{-h,--help}'[Show help]'
       ;;
   esac
 }

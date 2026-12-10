@@ -9,6 +9,14 @@ PGSQL_USER="${DB_PGSQL_USER:-root}"
 MYSQL_PASS="${MYSQL_PWD:-exploded}"
 PGSQL_PASS="${PGPASSWORD:-exploded}"
 
+# Local Docker Compose services (name|container|ports|compose_path)
+SERVICES=(
+  "mysql|$MYSQL_CONTAINER|3306|/opt/docker/mysql/compose.yaml"
+  "pgsql|$PGSQL_CONTAINER|5432|/opt/docker/postgre/compose.yaml"
+  "valkey|valkey|6379|/opt/docker/valkey/compose.yaml"
+  "mailpit|mailpit|1025, 8025|/opt/docker/mailpit/compose.yaml"
+)
+
 # Colors (disabled when stdout is not a TTY)
 if [[ -t 1 ]]; then
   C_BOLD=$'\033[1m'
@@ -35,12 +43,15 @@ ${C_BOLD}Usage:${C_RESET}
   db <command> [arguments] [options]
 
 ${C_BOLD}Commands:${C_RESET}
-  ${C_CYAN}list${C_RESET}                              List databases (both engines grouped by default)
+  ${C_CYAN}list${C_RESET}                              List databases with sizes (both engines grouped)
   ${C_CYAN}create${C_RESET} <name>                     Create a database
-  ${C_CYAN}drop${C_RESET} [name]                       Drop a database (fuzzy picker if name omitted)
-  ${C_CYAN}import${C_RESET} <name> <file.sql[.gz]>     Import an SQL dump (auto-creates DB, supports .gz)
+  ${C_CYAN}drop${C_RESET} [name]                       Drop database(s) (fzf multi-select if name omitted)
+  ${C_CYAN}clone${C_RESET} <source> <target>           Clone a database directly without an intermediate file
+  ${C_CYAN}import${C_RESET} <name> <file.sql[.gz]>     Import an SQL dump (fast mode, auto-creates DB, .gz)
   ${C_CYAN}export${C_RESET} [name] [file.sql[.gz]]     Export a database (fuzzy picker if name omitted)
   ${C_CYAN}shell${C_RESET} [name]                      Open an interactive mysql or psql shell
+  ${C_CYAN}status${C_RESET}                            Show local Docker DB & mail service status
+  ${C_CYAN}up${C_RESET} [service]                      Start local Docker services (mysql, pgsql, valkey, mailpit)
   ${C_CYAN}help${C_RESET}                              Show this help message
 
 ${C_BOLD}Global Options:${C_RESET}
@@ -53,13 +64,13 @@ ${C_BOLD}Command Options:${C_RESET}
   create:  --drop                   Drop the database first if it already exists
            --vector                 Enable pgvector extension (PostgreSQL only)
   drop:    -y, --yes                Skip confirmation prompt
+  clone:   --fresh                  Drop and recreate target database if it exists
   import:  --fresh                  Drop and recreate the database before importing
            --force                  Continue importing even if an SQL error occurs
 
 ${C_BOLD}Notes:${C_RESET}
-  - If --mysql or --pgsql is omitted on create, drop, import, export, or shell,
-    you will be prompted to select an engine (default: MySQL).
-  - Omit [name] on drop, export, or shell to pick interactively with fzf.
+  - Engine is auto-detected when a database exists in only one engine.
+  - Omit [name] on drop (multi-select), export, or shell to pick interactively with fzf.
   - Passwords are read from MYSQL_PWD / PGPASSWORD environment variables.
 EOF
 }
@@ -73,13 +84,13 @@ require_container() {
   if [[ "$engine" == "mysql" ]]; then
     if ! container_running "$MYSQL_CONTAINER"; then
       err "MySQL container '$MYSQL_CONTAINER' is not running."
-      printf "  Start it with: docker compose -f /opt/docker/mysql/compose.yaml up -d\n" >&2
+      printf "  Start it with: db up mysql\n" >&2
       exit 1
     fi
   else
     if ! container_running "$PGSQL_CONTAINER"; then
       err "PostgreSQL container '$PGSQL_CONTAINER' is not running."
-      printf "  Start it with: docker compose -f /opt/docker/postgre/compose.yaml up -d\n" >&2
+      printf "  Start it with: db up pgsql\n" >&2
       exit 1
     fi
   fi
@@ -178,6 +189,18 @@ pgsql_exec() {
   docker exec -i -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" psql -U "$PGSQL_USER" "$@"
 }
 
+# MySQL 9 disallows md5() in GENERATED ALWAYS AS expressions (e.g. Laravel Pulse).
+# Rewrite unhex(md5(<expr>)) -> unhex(left(sha2(<expr>, 256), 32)) on the fly.
+mysql_compat_filter() {
+  LC_ALL=C sed -E 's/(GENERATED ALWAYS AS \()unhex\(md5\(([^)]+)\)\)/\1unhex(left(sha2(\2, 256), 32))/Ig'
+}
+
+mysql_fast_wrap() {
+  printf "SET autocommit=0;\nSET unique_checks=0;\nSET foreign_key_checks=0;\n"
+  mysql_compat_filter
+  printf "\nCOMMIT;\nSET foreign_key_checks=1;\nSET unique_checks=1;\nSET autocommit=1;\n"
+}
+
 db_exists() {
   local engine="$1"
   local name="$2"
@@ -197,6 +220,15 @@ format_size() {
   du -h "$file" 2>/dev/null | awk '{print $1}'
 }
 
+format_bytes() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b >= 1073741824) printf "%.2f GB", b / 1073741824
+    else if (b >= 1048576) printf "%.1f MB", b / 1048576
+    else if (b >= 1024) printf "%.0f kB", b / 1024
+    else printf "%d B", b
+  }'
+}
+
 format_duration() {
   local secs="$1"
   if (( secs < 60 )); then
@@ -206,17 +238,9 @@ format_duration() {
   fi
 }
 
-PICKED_DB=""
-pick_db_fzf() {
-  local prompt="$1"
-  local include_shell="${2:-false}"
-
-  if ! command -v fzf >/dev/null 2>&1 || [[ ! -t 0 ]]; then
-    return 1
-  fi
-
-  local entries=""
-  local db
+build_fzf_entries() {
+  local include_shell="${1:-false}"
+  local entries="" db
 
   if [[ -z "$ENGINE" || "$ENGINE" == "mysql" ]] && container_running "$MYSQL_CONTAINER"; then
     if [[ "$include_shell" == "true" ]]; then
@@ -236,6 +260,20 @@ pick_db_fzf() {
     done < <(list_engine_dbs "pgsql" "$FLAG_ALL" "true")
   fi
 
+  printf "%s" "$entries"
+}
+
+PICKED_DB=""
+pick_db_fzf() {
+  local prompt="$1"
+  local include_shell="${2:-false}"
+
+  if ! command -v fzf >/dev/null 2>&1 || [[ ! -t 0 ]]; then
+    return 1
+  fi
+
+  local entries
+  entries="$(build_fzf_entries "$include_shell")"
   if [[ -z "$entries" ]]; then
     err "No databases found."
     exit 1
@@ -260,6 +298,36 @@ pick_db_fzf() {
   return 1
 }
 
+PICKED_MULTI=()
+pick_dbs_multi_fzf() {
+  local prompt="$1"
+
+  if ! command -v fzf >/dev/null 2>&1 || [[ ! -t 0 ]]; then
+    return 1
+  fi
+
+  local entries
+  entries="$(build_fzf_entries "false")"
+  if [[ -z "$entries" ]]; then
+    err "No databases found."
+    exit 1
+  fi
+
+  local selections
+  if ! selections="$(printf "%s" "$entries" | fzf -m --height=50% --reverse --border --header="Tab: multi-select | Enter: confirm | Esc: cancel" --prompt="$prompt > ")"; then
+    info "Aborted."
+    exit 0
+  fi
+
+  PICKED_MULTI=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && PICKED_MULTI+=("$line")
+  done <<< "$selections"
+
+  (( ${#PICKED_MULTI[@]} > 0 ))
+}
+
 # --- Subcommands ---
 
 list_engine_dbs() {
@@ -276,32 +344,47 @@ list_engine_dbs() {
       return 0
     fi
 
-    local query
-    if [[ "$show_all" == "true" ]]; then
-      query="SHOW DATABASES;"
-    else
-      query="SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME;"
-    fi
-
-    local dbs
-    dbs="$(mysql_exec -N -s -e "$query")"
-
     if [[ "$plain" == "true" ]]; then
+      local q
+      if [[ "$show_all" == "true" ]]; then
+        q="SHOW DATABASES;"
+      else
+        q="SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME;"
+      fi
+      local dbs
+      dbs="$(mysql_exec -N -s -e "$q")"
       [[ -n "$dbs" ]] && printf "%s\n" "$dbs"
       return 0
     fi
 
+    local where_clause=""
+    if [[ "$show_all" != "true" ]]; then
+      where_clause="WHERE s.SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys')"
+    fi
+
+    local rows
+    rows="$(mysql_exec -N -s -e "
+      SELECT s.SCHEMA_NAME, COALESCE(SUM(t.data_length + t.index_length), 0)
+      FROM information_schema.SCHEMATA s
+      LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME
+      $where_clause
+      GROUP BY s.SCHEMA_NAME
+      ORDER BY s.SCHEMA_NAME;
+    ")"
+
     printf "%sMySQL%s %s(%s)%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$MYSQL_CONTAINER" "$C_RESET"
-    if [[ -z "$dbs" ]]; then
+    if [[ -z "$rows" ]]; then
       printf "  %s(no databases)%s\n" "$C_DIM" "$C_RESET"
     else
-      while IFS= read -r db; do
+      local db bytes sz
+      while IFS=$'\t' read -r db bytes; do
+        sz="$(format_bytes "$bytes")"
         if [[ -n "$dup_list" ]] && printf "%s\n" "$dup_list" | grep -Fxq "$db"; then
-          printf "  %s%s%s %s(in both)%s\n" "$C_YELLOW" "$db" "$C_RESET" "$C_DIM" "$C_RESET"
+          printf "  %s%-32s%s %s%9s%s  %s(in both)%s\n" "$C_YELLOW" "$db" "$C_RESET" "$C_DIM" "$sz" "$C_RESET" "$C_DIM" "$C_RESET"
         else
-          printf "  %s\n" "$db"
+          printf "  %-32s %s%9s%s\n" "$db" "$C_DIM" "$sz" "$C_RESET"
         fi
-      done <<< "$dbs"
+      done <<< "$rows"
     fi
   else
     if ! container_running "$PGSQL_CONTAINER"; then
@@ -311,32 +394,44 @@ list_engine_dbs() {
       return 0
     fi
 
-    local query
-    if [[ "$show_all" == "true" ]]; then
-      query="SELECT datname FROM pg_database ORDER BY datname;"
-    else
-      query="SELECT datname FROM pg_database WHERE datistemplate = false AND datname <> 'postgres' ORDER BY datname;"
-    fi
-
-    local dbs
-    dbs="$(pgsql_exec -d postgres -tAc "$query")"
-
     if [[ "$plain" == "true" ]]; then
+      local q
+      if [[ "$show_all" == "true" ]]; then
+        q="SELECT datname FROM pg_database ORDER BY datname;"
+      else
+        q="SELECT datname FROM pg_database WHERE datistemplate = false AND datname <> 'postgres' ORDER BY datname;"
+      fi
+      local dbs
+      dbs="$(pgsql_exec -d postgres -tAc "$q")"
       [[ -n "$dbs" ]] && printf "%s\n" "$dbs"
       return 0
     fi
 
+    local where_clause=""
+    if [[ "$show_all" != "true" ]]; then
+      where_clause="WHERE datistemplate = false AND datname <> 'postgres'"
+    fi
+
+    local rows
+    rows="$(pgsql_exec -d postgres -tAF $'\t' -c "
+      SELECT datname, pg_size_pretty(pg_database_size(datname))
+      FROM pg_database
+      $where_clause
+      ORDER BY datname;
+    ")"
+
     printf "%sPostgreSQL%s %s(%s)%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$PGSQL_CONTAINER" "$C_RESET"
-    if [[ -z "$dbs" ]]; then
+    if [[ -z "$rows" ]]; then
       printf "  %s(no databases)%s\n" "$C_DIM" "$C_RESET"
     else
-      while IFS= read -r db; do
+      local db sz
+      while IFS=$'\t' read -r db sz; do
         if [[ -n "$dup_list" ]] && printf "%s\n" "$dup_list" | grep -Fxq "$db"; then
-          printf "  %s%s%s %s(in both)%s\n" "$C_YELLOW" "$db" "$C_RESET" "$C_DIM" "$C_RESET"
+          printf "  %s%-32s%s %s%9s%s  %s(in both)%s\n" "$C_YELLOW" "$db" "$C_RESET" "$C_DIM" "$sz" "$C_RESET" "$C_DIM" "$C_RESET"
         else
-          printf "  %s\n" "$db"
+          printf "  %-32s %s%9s%s\n" "$db" "$C_DIM" "$sz" "$C_RESET"
         fi
-      done <<< "$dbs"
+      done <<< "$rows"
     fi
   fi
 }
@@ -446,9 +541,40 @@ cmd_create() {
 
 cmd_drop() {
   local name="${POS_ARGS[0]:-}"
-  if [[ -z "$name" ]] && pick_db_fzf "Drop database"; then
-    name="$PICKED_DB"
+
+  # Multi-select interactive drop when no database name is provided
+  if [[ -z "$name" ]]; then
+    if pick_dbs_multi_fzf "Drop database(s)"; then
+      local count="${#PICKED_MULTI[@]}"
+      if [[ "$FLAG_YES" != "true" && -t 0 ]]; then
+        printf "%sSelected database(s) to drop (%d):%s\n" "$C_BOLD" "$count" "$C_RESET" >&2
+        local item
+        for item in "${PICKED_MULTI[@]}"; do
+          printf "  %s- %s%s\n" "$C_YELLOW" "$item" "$C_RESET" >&2
+        done
+        local confirm=""
+        printf "Proceed with dropping %d database(s)? [y/N]: " "$count" >&2
+        read -r confirm || confirm=""
+        if [[ ! "${confirm,,}" =~ ^(y|yes)$ ]]; then
+          info "Aborted."
+          return 0
+        fi
+      fi
+
+      local item eng dbname
+      for item in "${PICKED_MULTI[@]}"; do
+        if [[ "$item" =~ ^\[(mysql|pgsql)\]\ (.+)$ ]]; then
+          eng="${BASH_REMATCH[1]}"
+          dbname="${BASH_REMATCH[2]}"
+          require_container "$eng"
+          drop_db_raw "$eng" "$dbname"
+          ok "Dropped database '$dbname' from $(engine_label "$eng")."
+        fi
+      done
+      return 0
+    fi
   fi
+
   validate_db_name "$name"
   detect_engine_for_db "$name"
   require_container "$ENGINE"
@@ -470,6 +596,61 @@ cmd_drop() {
 
   drop_db_raw "$ENGINE" "$name"
   ok "Dropped database '$name' from $(engine_label "$ENGINE")."
+}
+
+cmd_clone() {
+  local src="${POS_ARGS[0]:-}"
+  local dst="${POS_ARGS[1]:-}"
+  validate_db_name "$src"
+
+  if [[ -z "$dst" ]]; then
+    err "Target database name is required. Usage: db clone <source> <target> [--fresh] [--mysql|--pgsql]"
+    exit 1
+  fi
+  validate_db_name "$dst"
+
+  if [[ "$src" == "$dst" ]]; then
+    err "Source and target database names must be different."
+    exit 1
+  fi
+
+  detect_engine_for_db "$src"
+  require_container "$ENGINE"
+
+  if ! db_exists "$ENGINE" "$src"; then
+    err "Source database '$src' does not exist on $(engine_label "$ENGINE")."
+    exit 1
+  fi
+
+  if db_exists "$ENGINE" "$dst"; then
+    if [[ "$FLAG_FRESH" == "true" ]]; then
+      info "Dropping existing target database '$dst' on $(engine_label "$ENGINE")..."
+      drop_db_raw "$ENGINE" "$dst"
+    else
+      err "Target database '$dst' already exists on $(engine_label "$ENGINE"). Use --fresh to overwrite it."
+      exit 1
+    fi
+  fi
+
+  create_db_raw "$ENGINE" "$dst"
+
+  local start_ts elapsed
+  start_ts="$(date +%s)"
+  info "Cloning '$src' -> '$dst' ($(engine_label "$ENGINE"))..."
+
+  if [[ "$ENGINE" == "mysql" ]]; then
+    docker exec -e "MYSQL_PWD=$MYSQL_PASS" "$MYSQL_CONTAINER" \
+      mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --set-gtid-purged=OFF "$src" \
+      | mysql_fast_wrap \
+      | mysql_exec "$dst"
+  else
+    docker exec -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" \
+      pg_dump -U "$PGSQL_USER" -d "$src" \
+      | pgsql_exec -d "$dst" -v ON_ERROR_STOP=1 >/dev/null
+  fi
+
+  elapsed=$(( $(date +%s) - start_ts ))
+  ok "Cloned '$src' -> '$dst' ($(engine_label "$ENGINE")) in $(format_duration "$elapsed")."
 }
 
 cmd_import() {
@@ -523,23 +704,17 @@ cmd_import() {
     local mysql_flags=()
     [[ "$FLAG_FORCE" == "true" ]] && mysql_flags+=("--force")
 
-    # MySQL 9 disallows md5() in GENERATED ALWAYS AS expressions (e.g. Laravel Pulse).
-    # Rewrite unhex(md5(<expr>)) -> unhex(left(sha2(<expr>, 256), 32)) on the fly.
-    mysql_compat_filter() {
-      LC_ALL=C sed -E 's/(GENERATED ALWAYS AS \()unhex\(md5\(([^)]+)\)\)/\1unhex(left(sha2(\2, 256), 32))/Ig'
-    }
-
     if [[ "$file" == *.gz ]]; then
       if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
-        pv "$file" | zcat | mysql_compat_filter | mysql_exec "${mysql_flags[@]}" "$name"
+        pv "$file" | zcat | mysql_fast_wrap | mysql_exec "${mysql_flags[@]}" "$name"
       else
-        zcat "$file" | mysql_compat_filter | mysql_exec "${mysql_flags[@]}" "$name"
+        zcat "$file" | mysql_fast_wrap | mysql_exec "${mysql_flags[@]}" "$name"
       fi
     else
       if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then
-        pv "$file" | mysql_compat_filter | mysql_exec "${mysql_flags[@]}" "$name"
+        pv "$file" | mysql_fast_wrap | mysql_exec "${mysql_flags[@]}" "$name"
       else
-        mysql_compat_filter < "$file" | mysql_exec "${mysql_flags[@]}" "$name"
+        mysql_fast_wrap < "$file" | mysql_exec "${mysql_flags[@]}" "$name"
       fi
     fi
   else
@@ -595,7 +770,6 @@ cmd_export() {
   start_ts="$(date +%s)"
   info "Exporting '$name' ($(engine_label "$ENGINE")) to $out..."
 
-  # Clean up partial output file if export fails
   trap 'rm -f "$out"' ERR
 
   if [[ "$ENGINE" == "mysql" ]]; then
@@ -647,6 +821,52 @@ cmd_shell() {
     fi
   else
     exec docker exec -it -e "PGPASSWORD=$PGSQL_PASS" "$PGSQL_CONTAINER" psql -U "$PGSQL_USER" -d "${name:-postgres}"
+  fi
+}
+
+cmd_status() {
+  printf "%s%-10s %-10s %-12s %s%s\n" "$C_BOLD" "SERVICE" "STATUS" "PORTS" "COMPOSE" "$C_RESET"
+  local entry svc container ports compose
+  for entry in "${SERVICES[@]}"; do
+    IFS='|' read -r svc container ports compose <<< "$entry"
+    if container_running "$container"; then
+      printf "%-10s %s%-10s%s %-12s %s%s%s\n" "$svc" "$C_GREEN" "running" "$C_RESET" "$ports" "$C_DIM" "$compose" "$C_RESET"
+    else
+      printf "%-10s %s%-10s%s %-12s %s%s%s\n" "$svc" "$C_RED" "stopped" "$C_RESET" "$ports" "$C_DIM" "$compose" "$C_RESET"
+    fi
+  done
+}
+
+cmd_up() {
+  local target="${POS_ARGS[0]:-}"
+  local matched="false"
+  local entry svc container ports compose
+
+  for entry in "${SERVICES[@]}"; do
+    IFS='|' read -r svc container ports compose <<< "$entry"
+    if [[ -n "$target" && "$target" != "$svc" ]]; then
+      continue
+    fi
+    matched="true"
+
+    if container_running "$container"; then
+      ok "$svc is already running (port $ports)."
+      continue
+    fi
+
+    if [[ ! -f "$compose" ]]; then
+      err "Compose file not found for '$svc': $compose"
+      continue
+    fi
+
+    info "Starting $svc..."
+    docker compose -f "$compose" up -d >/dev/null
+    ok "Started $svc (port $ports)."
+  done
+
+  if [[ -n "$target" && "$matched" == "false" ]]; then
+    err "Unknown service '$target'. Available: mysql, pgsql, valkey, mailpit"
+    exit 1
   fi
 }
 
@@ -737,6 +957,9 @@ case "$COMMAND" in
   drop)
     cmd_drop
     ;;
+  clone)
+    cmd_clone
+    ;;
   import)
     cmd_import
     ;;
@@ -745,6 +968,12 @@ case "$COMMAND" in
     ;;
   shell)
     cmd_shell
+    ;;
+  status)
+    cmd_status
+    ;;
+  up)
+    cmd_up
     ;;
   *)
     err "Unknown command: $COMMAND"
