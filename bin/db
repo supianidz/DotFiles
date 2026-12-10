@@ -265,6 +265,7 @@ list_engine_dbs() {
   local engine="$1"
   local show_all="$2"
   local plain="$3"
+  local dup_list="${4:-}"
 
   if [[ "$engine" == "mysql" ]]; then
     if ! container_running "$MYSQL_CONTAINER"; then
@@ -294,7 +295,11 @@ list_engine_dbs() {
       printf "  %s(no databases)%s\n" "$C_DIM" "$C_RESET"
     else
       while IFS= read -r db; do
-        printf "  %s\n" "$db"
+        if [[ -n "$dup_list" ]] && printf "%s\n" "$dup_list" | grep -Fxq "$db"; then
+          printf "  %s%s%s %s(in both)%s\n" "$C_YELLOW" "$db" "$C_RESET" "$C_DIM" "$C_RESET"
+        else
+          printf "  %s\n" "$db"
+        fi
       done <<< "$dbs"
     fi
   else
@@ -325,7 +330,11 @@ list_engine_dbs() {
       printf "  %s(no databases)%s\n" "$C_DIM" "$C_RESET"
     else
       while IFS= read -r db; do
-        printf "  %s\n" "$db"
+        if [[ -n "$dup_list" ]] && printf "%s\n" "$dup_list" | grep -Fxq "$db"; then
+          printf "  %s%s%s %s(in both)%s\n" "$C_YELLOW" "$db" "$C_RESET" "$C_DIM" "$C_RESET"
+        else
+          printf "  %s\n" "$db"
+        fi
       done <<< "$dbs"
     fi
   fi
@@ -335,9 +344,25 @@ cmd_list() {
   if [[ -n "$ENGINE" ]]; then
     list_engine_dbs "$ENGINE" "$FLAG_ALL" "$FLAG_PLAIN"
   else
-    list_engine_dbs "mysql" "$FLAG_ALL" "$FLAG_PLAIN"
+    local dup_list=""
+    if [[ "$FLAG_PLAIN" != "true" ]] && container_running "$MYSQL_CONTAINER" && container_running "$PGSQL_CONTAINER"; then
+      local mysql_dbs pgsql_dbs
+      mysql_dbs="$(list_engine_dbs "mysql" "$FLAG_ALL" "true" | sort)"
+      pgsql_dbs="$(list_engine_dbs "pgsql" "$FLAG_ALL" "true" | sort)"
+      if [[ -n "$mysql_dbs" && -n "$pgsql_dbs" ]]; then
+        dup_list="$(comm -12 <(printf "%s\n" "$mysql_dbs") <(printf "%s\n" "$pgsql_dbs"))"
+      fi
+    fi
+
+    list_engine_dbs "mysql" "$FLAG_ALL" "$FLAG_PLAIN" "$dup_list"
     [[ "$FLAG_PLAIN" != "true" ]] && printf "\n"
-    list_engine_dbs "pgsql" "$FLAG_ALL" "$FLAG_PLAIN"
+    list_engine_dbs "pgsql" "$FLAG_ALL" "$FLAG_PLAIN" "$dup_list"
+
+    if [[ "$FLAG_PLAIN" != "true" && -n "$dup_list" ]]; then
+      local dup_inline
+      dup_inline="$(printf "%s\n" "$dup_list" | paste -sd ', ' -)"
+      printf "\n%sNote:%s Found in both MySQL & PostgreSQL: %s%s%s\n" "$C_YELLOW" "$C_RESET" "$C_BOLD" "$dup_inline" "$C_RESET"
+    fi
   fi
 }
 
