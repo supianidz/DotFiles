@@ -65,8 +65,15 @@ collect_ports() {
   local filter_port="${1:-}"
   run_ss | awk -v filter="$filter_port" '
   {
-    proto = $1
-    local_ep = $5
+    if ($1 == "tcp" || $1 == "udp") {
+      proto = $1
+      local_ep = $5
+      proc_start = 7
+    } else {
+      proto = "tcp"
+      local_ep = $4
+      proc_start = 6
+    }
 
     # Split local_ep on last colon (handles IPv4, IPv6 [::]:port, and interface %eth0)
     idx = 0
@@ -85,7 +92,7 @@ collect_ports() {
 
     # Extract first process name & pid from users:(("name",pid=123,fd=4))
     rest = ""
-    for (i = 7; i <= NF; i++) rest = rest " " $i
+    for (i = proc_start; i <= NF; i++) rest = rest " " $i
 
     proc = "-"
     pid = "-"
