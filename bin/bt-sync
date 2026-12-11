@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""
+bt-sync — Sync Bluetooth pairing keys from Windows dual-boot partition to Linux (BlueZ).
+
+Zero external dependencies (uses Python 3 stdlib to read the Windows SYSTEM registry hive).
+
+Usage:
+  bt-sync                     Sync all paired devices found in both Windows and Linux
+  bt-sync F-410E              Sync only devices matching name or MAC (case-insensitive)
+  bt-sync --list              Show Windows vs Linux keys without modifying anything
+  bt-sync --dry-run           Preview changes without modifying BlueZ files
+  bt-sync --partition /dev/X  Use a specific Windows NTFS partition
+  bt-sync --hive /path/SYSTEM Read directly from an already-accessible SYSTEM hive file
+"""
+
+import argparse
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+BLUEZ_DIR = "/var/lib/bluetooth"
+HBIN_BASE = 0x1000
+
+
+class RegHive:
+    """Minimal read-only Windows Registry (regf) parser."""
+
+    def __init__(self, path: str):
+        with open(path, "rb") as f:
+            self.data = f.read()
+        if self.data[:4] != b"regf":
+            raise ValueError(f"Not a valid Windows registry hive: {path}")
+        self.root_offset = struct.unpack_from("<I", self.data, 0x24)[0]
+
+    def _read_cell(self, rel_offset: int) -> bytes:
+        off = HBIN_BASE + rel_offset
+        size = struct.unpack_from("<i", self.data, off)[0]
+        return self.data[off + 4 : off + abs(size)]
+
+    def _nk_info(self, rel_offset: int) -> dict:
+        cell = self._read_cell(rel_offset)
+        if cell[:2] != b"nk":
+            raise ValueError(f"Expected nk cell at {rel_offset:#x}, got {cell[:2]!r}")
+        flags = struct.unpack_from("<H", cell, 2)[0]
+        num_subkeys = struct.unpack_from("<I", cell, 20)[0]
+        subkeys_off = struct.unpack_from("<I", cell, 28)[0]
+        num_values = struct.unpack_from("<I", cell, 36)[0]
+        values_off = struct.unpack_from("<I", cell, 40)[0]
+        name_len = struct.unpack_from("<H", cell, 72)[0]
+        raw_name = cell[76 : 76 + name_len]
+        name = raw_name.decode("ascii" if (flags & 0x20) else "utf-16le", errors="replace")
+        return {
+            "name": name,
+            "num_subkeys": num_subkeys,
+            "subkeys_off": subkeys_off,
+            "num_values": num_values,
+            "values_off": values_off,
+        }
+
+    def _read_subkey_list(self, list_off: int) -> list[int]:
+        cell = self._read_cell(list_off)
+        sig = cell[:2]
+        count = struct.unpack_from("<H", cell, 2)[0]
+        res: list[int] = []
+        if sig in (b"lf", b"lh"):
+            for i in range(count):
+                res.append(struct.unpack_from("<I", cell, 4 + i * 8)[0])
+        elif sig == b"li":
+            for i in range(count):
+                res.append(struct.unpack_from("<I", cell, 4 + i * 4)[0])
+        elif sig == b"ri":
+            for i in range(count):
+                sub_off = struct.unpack_from("<I", cell, 4 + i * 4)[0]
+                res.extend(self._read_subkey_list(sub_off))
+        else:
+            raise ValueError(f"Unknown subkey list signature: {sig!r}")
+        return res
+
+    def subkeys(self, nk_off: int) -> list[int]:
+        info = self._nk_info(nk_off)
+        if info["num_subkeys"] == 0 or info["subkeys_off"] == 0xFFFFFFFF:
+            return []
+        return self._read_subkey_list(info["subkeys_off"])
+
+    def key_name(self, nk_off: int) -> str:
+        return self._nk_info(nk_off)["name"]
+
+    def find_key(self, path: str) -> int | None:
+        cur = self.root_offset
+        for part in path.split("\\"):
+            if not part:
+                continue
+            found = None
+            for sk in self.subkeys(cur):
+                if self.key_name(sk).lower() == part.lower():
+                    found = sk
+                    break
+            if found is None:
+                return None
+            cur = found
+        return cur
+
+    def values(self, nk_off: int) -> dict[str, tuple[int, bytes]]:
+        info = self._nk_info(nk_off)
+        if info["num_values"] == 0 or info["values_off"] == 0xFFFFFFFF:
+            return {}
+        vlist = self._read_cell(info["values_off"])
+        vals: dict[str, tuple[int, bytes]] = {}
+        for i in range(info["num_values"]):
+            vk_off = struct.unpack_from("<I", vlist, i * 4)[0]
+            vk = self._read_cell(vk_off)
+            if vk[:2] != b"vk":
+                continue
+            name_len = struct.unpack_from("<H", vk, 2)[0]
+            data_len = struct.unpack_from("<I", vk, 4)[0]
+            data_off = struct.unpack_from("<I", vk, 8)[0]
+            vtype = struct.unpack_from("<I", vk, 12)[0]
+            flags = struct.unpack_from("<H", vk, 16)[0]
+            raw_name = vk[20 : 20 + name_len]
+            vname = raw_name.decode("ascii" if (flags & 1) else "utf-16le", errors="replace")
+            if data_len & 0x80000000:
+                actual_len = data_len & 0x7FFFFFFF
+                vdata = struct.pack("<I", data_off)[:actual_len]
+            else:
+                vdata = self._read_cell(data_off)[:data_len]
+            vals[vname] = (vtype, vdata)
+        return vals
+
+
+def fmt_mac(raw: str) -> str:
+    clean = re.sub(r"[^0-9a-fA-F]", "", raw).upper()
+    if len(clean) != 12:
+        return raw.upper()
+    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+
+
+def extract_windows_bt_keys(hive_path: str) -> dict[str, dict[str, dict]]:
+    """
+    Returns:
+      {
+        "AA:BB:CC:DD:EE:FF": {
+          "11:22:33:44:55:66": {
+            "link_key": "...",          # Classic BR/EDR (optional)
+            "ble": { ... }              # BLE keys (optional)
+          }
+        }
+      }
+    """
+    hive = RegHive(hive_path)
+    sel = hive.find_key("Select")
+    if sel is None:
+        raise RuntimeError("Could not find 'Select' key in SYSTEM hive")
+    sel_vals = hive.values(sel)
+    current = struct.unpack("<I", sel_vals["Current"][1])[0]
+    cs = f"ControlSet{current:03d}"
+
+    keys_nk = hive.find_key(f"{cs}\\Services\\BTHPORT\\Parameters\\Keys")
+    if keys_nk is None:
+        raise RuntimeError(f"No Bluetooth keys found under {cs}\\Services\\BTHPORT\\Parameters\\Keys")
+
+    result: dict[str, dict[str, dict]] = {}
+    for adapter_sk in hive.subkeys(keys_nk):
+        adapter_name = hive.key_name(adapter_sk)
+        if not re.fullmatch(r"[0-9a-fA-F]{12}", adapter_name):
+            continue
+        adapter_mac = fmt_mac(adapter_name)
+        devices: dict[str, dict] = {}
+
+        # Classic BR/EDR LinkKeys are REG_BINARY values named by 12-hex device MAC
+        for vname, (vtype, vdata) in hive.values(adapter_sk).items():
+            if re.fullmatch(r"[0-9a-fA-F]{12}", vname) and len(vdata) == 16:
+                dev_mac = fmt_mac(vname)
+                devices.setdefault(dev_mac, {})["link_key"] = vdata.hex().upper()
+
+        # BLE devices are subkeys named by 12-hex device MAC
+        for dev_sk in hive.subkeys(adapter_sk):
+            dname = hive.key_name(dev_sk)
+            if not re.fullmatch(r"[0-9a-fA-F]{12}", dname):
+                continue
+            dev_mac = fmt_mac(dname)
+            dvals = hive.values(dev_sk)
+            ble: dict[str, str] = {}
+            if "LTK" in dvals and len(dvals["LTK"][1]) == 16:
+                ble["LTK"] = dvals["LTK"][1].hex().upper()
+            if "ERand" in dvals and len(dvals["ERand"][1]) == 8:
+                ble["ERand"] = str(struct.unpack("<Q", dvals["ERand"][1])[0])
+            if "EDIV" in dvals and len(dvals["EDIV"][1]) >= 4:
+                ble["EDIV"] = str(struct.unpack("<I", dvals["EDIV"][1][:4])[0])
+            if "IRK" in dvals and len(dvals["IRK"][1]) == 16:
+                ble["IRK"] = dvals["IRK"][1].hex().upper()
+            if "CSRK" in dvals and len(dvals["CSRK"][1]) == 16:
+                ble["CSRK"] = dvals["CSRK"][1].hex().upper()
+            if "KeyLength" in dvals and len(dvals["KeyLength"][1]) >= 4:
+                ble["KeyLength"] = str(struct.unpack("<I", dvals["KeyLength"][1][:4])[0])
+            if ble:
+                devices.setdefault(dev_mac, {})["ble"] = ble
+
+        result[adapter_mac] = devices
+    return result
+
+
+def find_windows_hive(partition: str | None) -> tuple[str, str | None]:
+    """
+    Locate Windows SYSTEM registry hive.
+    Returns (hive_path, temp_mount_dir_or_None).
+    """
+    hive_rel = "Windows/System32/config/SYSTEM"
+
+    if partition:
+        # Check if already mounted
+        out = subprocess.check_output(
+            ["lsblk", "-rno", "MOUNTPOINT", partition], text=True
+        ).strip()
+        if out:
+            candidate = os.path.join(out, hive_rel)
+            if os.path.isfile(candidate):
+                return candidate, None
+            raise FileNotFoundError(f"SYSTEM hive not found at {candidate}")
+        mnt = tempfile.mkdtemp(prefix="bt-sync-win-")
+        try:
+            subprocess.check_call(["mount", "-o", "ro", partition, mnt])
+            candidate = os.path.join(mnt, hive_rel)
+            if os.path.isfile(candidate):
+                return candidate, mnt
+            subprocess.call(["umount", mnt])
+            os.rmdir(mnt)
+            raise FileNotFoundError(f"SYSTEM hive not found on {partition}")
+        except Exception:
+            if os.path.ismount(mnt):
+                subprocess.call(["umount", mnt])
+            if os.path.isdir(mnt):
+                os.rmdir(mnt)
+            raise
+
+    # Auto-detect NTFS partitions via lsblk
+    out = subprocess.check_output(
+        ["lsblk", "-P", "-o", "PATH,FSTYPE,LABEL,MOUNTPOINT"], text=True
+    )
+    candidates: list[tuple[int, str, str]] = []
+    for line in out.splitlines():
+        fields = dict(re.findall(r'(\w+)="([^"]*)"', line))
+        if fields.get("FSTYPE", "").lower() != "ntfs":
+            continue
+        label = fields.get("LABEL", "").lower()
+        if "recovery" in label:
+            continue
+        priority = 0 if "win" in label else 1
+        candidates.append((priority, fields["PATH"], fields.get("MOUNTPOINT", "")))
+
+    candidates.sort(key=lambda x: x[0])
+
+    # First check already-mounted NTFS partitions
+    for _, dev, mnt in candidates:
+        if mnt:
+            candidate = os.path.join(mnt, hive_rel)
+            if os.path.isfile(candidate):
+                return candidate, None
+
+    # Otherwise try mounting unmounted NTFS partitions read-only
+    for _, dev, mnt in candidates:
+        if mnt:
+            continue
+        tmp_mnt = tempfile.mkdtemp(prefix="bt-sync-win-")
+        try:
+            res = subprocess.run(
+                ["mount", "-o", "ro", dev, tmp_mnt],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                candidate = os.path.join(tmp_mnt, hive_rel)
+                if os.path.isfile(candidate):
+                    return candidate, tmp_mnt
+                subprocess.call(["umount", tmp_mnt])
+            os.rmdir(tmp_mnt)
+        except Exception:
+            if os.path.ismount(tmp_mnt):
+                subprocess.call(["umount", tmp_mnt])
+            if os.path.isdir(tmp_mnt):
+                os.rmdir(tmp_mnt)
+
+    raise RuntimeError(
+        "Could not auto-detect Windows partition containing Windows/System32/config/SYSTEM. "
+        "Specify --partition /dev/sdXY or --hive /path/to/SYSTEM."
+    )
+
+
+def parse_bluez_info(path: str) -> tuple[str, dict[str, dict[str, str]]]:
+    """Read BlueZ info file preserving raw text and parsed section->key->val."""
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    sections: dict[str, dict[str, str]] = {}
+    cur = None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur = s[1:-1]
+            sections.setdefault(cur, {})
+        elif "=" in line and cur is not None:
+            k, v = line.split("=", 1)
+            sections[cur][k.strip()] = v.strip()
+    return text, sections
+
+
+def update_ini_section(text: str, section: str, updates: dict[str, str]) -> str:
+    """Update keys in an INI section (or append the section if missing)."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    in_section = False
+    found_section = False
+    remaining = dict(updates)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section and remaining:
+                for k, v in remaining.items():
+                    out.append(f"{k}={v}\n")
+                remaining.clear()
+            in_section = stripped[1:-1] == section
+            if in_section:
+                found_section = True
+            out.append(line)
+            continue
+
+        if in_section and "=" in line:
+            k = line.split("=", 1)[0].strip()
+            if k in remaining:
+                out.append(f"{k}={remaining.pop(k)}\n")
+                continue
+        out.append(line)
+
+    if in_section and remaining:
+        for k, v in remaining.items():
+            out.append(f"{k}={v}\n")
+        remaining.clear()
+
+    if not found_section and remaining:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append(f"\n[{section}]\n")
+        for k, v in remaining.items():
+            out.append(f"{k}={v}\n")
+
+    return "".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Sync Bluetooth pairing keys from Windows dual-boot partition to Linux (BlueZ)."
+    )
+    parser.add_argument(
+        "filter",
+        nargs="?",
+        help="Optional device name or MAC substring to sync (default: all matched devices)",
+    )
+    parser.add_argument("-l", "--list", action="store_true", help="List Windows vs Linux keys only")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Show changes without applying")
+    parser.add_argument("-p", "--partition", help="Windows NTFS partition (e.g. /dev/nvme1n1p3)")
+    parser.add_argument("--hive", help="Path to Windows SYSTEM registry hive file")
+    args = parser.parse_args()
+
+    # Re-exec with sudo if not root
+    if os.geteuid() != 0:
+        if shutil.which("sudo"):
+            os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+        print("Error: root privileges are required (run with sudo).", file=sys.stderr)
+        return 1
+
+    tmp_mnt = None
+    try:
+        if args.hive:
+            hive_path = args.hive
+        else:
+            hive_path, tmp_mnt = find_windows_hive(args.partition)
+
+        win_keys = extract_windows_bt_keys(hive_path)
+    finally:
+        if tmp_mnt:
+            subprocess.call(["umount", tmp_mnt])
+            if os.path.isdir(tmp_mnt):
+                os.rmdir(tmp_mnt)
+
+    if not os.path.isdir(BLUEZ_DIR):
+        print(f"Error: BlueZ directory not found: {BLUEZ_DIR}", file=sys.stderr)
+        return 1
+
+    pending_writes: list[tuple[str, str, str, list[str]]] = []
+    matched_any = False
+
+    for adapter_mac in sorted(os.listdir(BLUEZ_DIR)):
+        adapter_dir = os.path.join(BLUEZ_DIR, adapter_mac)
+        if not os.path.isdir(adapter_dir) or not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", adapter_mac):
+            continue
+        win_adapter = win_keys.get(adapter_mac, {})
+
+        for dev_mac in sorted(os.listdir(adapter_dir)):
+            info_path = os.path.join(adapter_dir, dev_mac, "info")
+            if not os.path.isfile(info_path):
+                continue
+
+            raw_text, sections = parse_bluez_info(info_path)
+            dev_name = sections.get("General", {}).get("Name", dev_mac)
+
+            if args.filter:
+                flt = args.filter.lower()
+                if flt not in dev_name.lower() and flt.replace(":", "") not in dev_mac.lower().replace(":", ""):
+                    continue
+
+            win_dev = win_adapter.get(dev_mac)
+            if not win_dev:
+                if args.list:
+                    print(f"[{adapter_mac}] {dev_name} ({dev_mac}): not found in Windows")
+                continue
+
+            matched_any = True
+            new_text = raw_text
+            changes: list[str] = []
+
+            # Classic Bluetooth LinkKey
+            if "link_key" in win_dev:
+                win_lk = win_dev["link_key"]
+                lin_lk = sections.get("LinkKey", {}).get("Key", "")
+                if lin_lk.upper() != win_lk:
+                    changes.append(f"LinkKey: {lin_lk or '(none)'} -> {win_lk}")
+                    new_text = update_ini_section(new_text, "LinkKey", {"Key": win_lk})
+
+            # BLE keys
+            if "ble" in win_dev:
+                ble = win_dev["ble"]
+                ltk_updates: dict[str, str] = {}
+                if "LTK" in ble:
+                    cur_ltk = sections.get("LongTermKey", {}).get("Key", "")
+                    if cur_ltk.upper() != ble["LTK"]:
+                        changes.append(f"LTK: {cur_ltk or '(none)'} -> {ble['LTK']}")
+                        ltk_updates["Key"] = ble["LTK"]
+                if "ERand" in ble:
+                    cur_rand = sections.get("LongTermKey", {}).get("Rand", "")
+                    if cur_rand != ble["ERand"]:
+                        changes.append(f"Rand: {cur_rand or '(none)'} -> {ble['ERand']}")
+                        ltk_updates["Rand"] = ble["ERand"]
+                if "EDIV" in ble:
+                    cur_ediv = sections.get("LongTermKey", {}).get("EDiv", "")
+                    if cur_ediv != ble["EDIV"]:
+                        changes.append(f"EDiv: {cur_ediv or '(none)'} -> {ble['EDIV']}")
+                        ltk_updates["EDiv"] = ble["EDIV"]
+                if "KeyLength" in ble:
+                    cur_len = sections.get("LongTermKey", {}).get("EncSize", "")
+                    if cur_len != ble["KeyLength"]:
+                        ltk_updates["EncSize"] = ble["KeyLength"]
+                if ltk_updates:
+                    new_text = update_ini_section(new_text, "LongTermKey", ltk_updates)
+
+                if "IRK" in ble:
+                    cur_irk = sections.get("IdentityResolvingKey", {}).get("Key", "")
+                    if cur_irk.upper() != ble["IRK"]:
+                        changes.append(f"IRK: {cur_irk or '(none)'} -> {ble['IRK']}")
+                        new_text = update_ini_section(new_text, "IdentityResolvingKey", {"Key": ble["IRK"]})
+
+                if "CSRK" in ble:
+                    cur_csrk = sections.get("LocalSignatureKey", {}).get("Key", "")
+                    if cur_csrk.upper() != ble["CSRK"]:
+                        changes.append(f"CSRK: {cur_csrk or '(none)'} -> {ble['CSRK']}")
+                        new_text = update_ini_section(new_text, "LocalSignatureKey", {"Key": ble["CSRK"]})
+
+            if not changes:
+                print(f"OK      {dev_name} ({dev_mac}) — already in sync with Windows")
+            else:
+                status = "DIFF" if (args.list or args.dry_run) else "UPDATE"
+                print(f"{status:<7} {dev_name} ({dev_mac})")
+                for c in changes:
+                    print(f"        {c}")
+                pending_writes.append((info_path, dev_name, new_text, changes))
+
+    if not matched_any:
+        print("No matching paired devices found in both Windows and Linux.")
+        return 0
+
+    if args.list or args.dry_run or not pending_writes:
+        return 0
+
+    print("\nRestarting bluetooth service to apply updates...")
+    subprocess.check_call(["systemctl", "stop", "bluetooth"])
+    try:
+        for info_path, _, new_text, _ in pending_writes:
+            with open(info_path, "w", encoding="utf-8") as f:
+                f.write(new_text)
+    finally:
+        subprocess.check_call(["systemctl", "start", "bluetooth"])
+
+    print(f"Done! Synced {len(pending_writes)} device(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
